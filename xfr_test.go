@@ -3,6 +3,7 @@ package dns
 import (
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -271,4 +272,86 @@ func TestTSIGNotSigned(t *testing.T) {
 	defer s.Shutdown()
 
 	axfrTestingSuiteWithMsgNotSigned(t, addrstr, tsigSecretProvider(tsigSecret))
+}
+
+func TestMultiEnvelopeXfrSubsequentRcodeError(t *testing.T) {
+	cases := []struct {
+		name      string
+		secondAns []RR
+		rcode     int
+	}{
+		{
+			name:      "servfail_with_closing_soa",
+			secondAns: []RR{xfrA, xfrSoa},
+			rcode:     RcodeServerFailure,
+		},
+		{
+			name:      "servfail_mid_transfer_without_soa",
+			secondAns: []RR{xfrA},
+			rcode:     RcodeServerFailure,
+		},
+		{
+			name:      "refused_empty_answer",
+			secondAns: nil,
+			rcode:     RcodeRefused,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			HandleFunc("miek.nl.", func(w ResponseWriter, req *Msg) {
+				defer func() { _ = w.Close() }()
+
+				first := new(Msg)
+				first.SetReply(req)
+				first.Authoritative = true
+				first.Answer = []RR{xfrSoa}
+				if err := w.WriteMsg(first); err != nil {
+					return
+				}
+
+				second := new(Msg)
+				second.SetReply(req)
+				second.Authoritative = true
+				second.Rcode = tc.rcode
+				second.Answer = tc.secondAns
+				_ = w.WriteMsg(second)
+			})
+			defer HandleRemove("miek.nl.")
+
+			s, addrstr, _, err := RunLocalTCPServer(":0")
+			if err != nil {
+				t.Fatalf("unable to run test server: %s", err)
+			}
+			defer func() { _ = s.Shutdown() }()
+
+			tr := new(Transfer)
+			m := new(Msg)
+			m.SetAxfr("miek.nl.")
+
+			c, err := tr.In(m, addrstr)
+			if err != nil {
+				t.Fatalf("failed to start zone transfer: %v", err)
+			}
+
+			var sawErr error
+			var envelopes int
+			for env := range c {
+				envelopes++
+				if env.Error != nil {
+					sawErr = env.Error
+				}
+			}
+			if envelopes != 2 {
+				t.Fatalf("expected 2 envelopes (initial SOA + error), got %d", envelopes)
+			}
+			if sawErr == nil {
+				t.Fatalf("expected AXFR error for subsequent message rcode %d, got nil after %d envelopes", tc.rcode, envelopes)
+			}
+			want := "dns: " + fmt.Sprintf(errXFR, tc.rcode)
+			if got := sawErr.Error(); got != want {
+				t.Fatalf("unexpected error %q, want %q", got, want)
+			}
+		})
+	}
 }
