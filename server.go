@@ -758,8 +758,8 @@ func (srv *Server) acceptRequest(m []byte, w *response) *Msg {
 	}
 
 	// A datagram cut at UDPSize no longer matches its counts and fails here.
-	if err = req.unpack(dh, m, off, true); err == nil {
-		err = req.checkRequest(dh)
+	if err = req.unpack(dh, m, off, unpackRequest); err == nil {
+		err = req.checkSections(dh)
 	}
 	opt := req.IsEdns0()
 	rcode := RcodeFormatError

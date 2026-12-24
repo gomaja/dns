@@ -658,7 +658,7 @@ func UnpackRRWithHeader(h RR_Header, msg []byte, off int) (rr RR, off1 int, err 
 
 // unpackRRslice unpacks msg[off:] into an []RR.
 // If we cannot unpack the whole array, then it will return nil
-func unpackRRslice(l int, msg []byte, off int) (dst1 []RR, off1 int, err error) {
+func unpackRRslice(l int, msg []byte, off int, mode unpackMode) (dst1 []RR, off1 int, err error) {
 	var r RR
 	// Don't pre-allocate, l may be under attacker control
 	var dst []RR
@@ -672,6 +672,9 @@ func unpackRRslice(l int, msg []byte, off int) (dst1 []RR, off1 int, err error) 
 		// If offset does not increase anymore, l is a lie
 		if off1 == off {
 			break
+		}
+		if mode == unpackTransfer && !validXfrRdata(r, msg[:off]) {
+			return nil, off, ErrRdata
 		}
 		dst = append(dst, r)
 	}
@@ -832,7 +835,15 @@ func (dns *Msg) packBufferWithCompressionMap(buf []byte, compression compression
 	return msg[:off], nil
 }
 
-func (dns *Msg) unpack(dh Header, msg []byte, off int, strictQuestions bool) (err error) {
+type unpackMode uint8
+
+const (
+	unpackDefault unpackMode = iota
+	unpackRequest
+	unpackTransfer
+)
+
+func (dns *Msg) unpack(dh Header, msg []byte, off int, mode unpackMode) (err error) {
 	// If we are at the end of the message we should return *just* the
 	// header. This can still be useful to the caller. 9.9.9.9 sends these
 	// when responding with REFUSED for instance.
@@ -849,7 +860,7 @@ func (dns *Msg) unpack(dh Header, msg []byte, off int, strictQuestions bool) (er
 	for i := 0; i < int(dh.Qdcount); i++ {
 		off1 := off
 		var q Question
-		q, off, err = unpackQuestion(msg, off, strictQuestions)
+		q, off, err = unpackQuestion(msg, off, mode != unpackDefault)
 		if err != nil {
 			return err
 		}
@@ -860,30 +871,22 @@ func (dns *Msg) unpack(dh Header, msg []byte, off int, strictQuestions bool) (er
 		dns.Question = append(dns.Question, q)
 	}
 
-	dns.Answer, off, err = unpackRRslice(int(dh.Ancount), msg, off)
-	// The header counts might have been wrong so we need to update it
-	dh.Ancount = uint16(len(dns.Answer))
+	dns.Answer, off, err = unpackRRslice(int(dh.Ancount), msg, off, mode)
 	if err == nil {
-		dns.Ns, off, err = unpackRRslice(int(dh.Nscount), msg, off)
+		dns.Ns, off, err = unpackRRslice(int(dh.Nscount), msg, off, mode)
 	}
-	// The header counts might have been wrong so we need to update it
-	dh.Nscount = uint16(len(dns.Ns))
 	if err == nil {
-		dns.Extra, _, err = unpackRRslice(int(dh.Arcount), msg, off)
+		dns.Extra, off, err = unpackRRslice(int(dh.Arcount), msg, off, mode)
 	}
-	// The header counts might have been wrong so we need to update it
-	dh.Arcount = uint16(len(dns.Extra))
+	if err == nil && mode == unpackTransfer && off != len(msg) {
+		return &Error{err: "trailing data in transfer message"}
+	}
 
 	// Set extended Rcode
 	if opt := dns.IsEdns0(); opt != nil {
 		dns.Rcode |= opt.ExtendedRcode()
 	}
 
-	// TODO(miek) make this an error?
-	// use PackOpt to let people tell how detailed the error reporting should be?
-	// if off != len(msg) {
-	//	// println("dns: extra bytes in dns packet", off, "<", len(msg))
-	// }
 	return err
 }
 
@@ -895,7 +898,7 @@ func (dns *Msg) Unpack(msg []byte) (err error) {
 	}
 
 	dns.setHdr(dh)
-	return dns.unpack(dh, msg, off, false)
+	return dns.unpack(dh, msg, off, unpackDefault)
 }
 
 // Convert a complete message to a string with dig-like output.

@@ -1,9 +1,16 @@
 package dns
 
 import (
+	"context"
 	"crypto"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"slices"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -28,7 +35,13 @@ type Transfer struct {
 	tsigLastMsgSigned bool
 	tsigUnsignedCount int
 	tsigUnsignedBuf   []byte
-	TLS               *tls.Config // TLS config. If Xfr over TLS will be attempted
+	TLS               *tls.Config   // If set, require TLS 1.3 or later and the "dot" ALPN protocol.
+	MaxMessages       int           // Maximum number of inbound messages, zero for unlimited.
+	MaxDuration       time.Duration // Overall timeout for inbound transfer I/O, zero for no overall timeout.
+
+	mu     sync.Mutex
+	done   <-chan struct{}
+	cancel context.CancelFunc
 }
 
 func (t *Transfer) tsigProvider() TsigProvider {
@@ -41,9 +54,39 @@ func (t *Transfer) tsigProvider() TsigProvider {
 	return nil
 }
 
-// TODO: Think we need to away to stop the transfer
+func (t *Transfer) stopped() bool {
+	select {
+	case <-t.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// Close stops an incoming transfer, including a pending dial or TLS handshake,
+// and closes its connection. It also unblocks delivery if the caller has
+// stopped reading from the channel returned by In. If the transfer was not
+// complete, that channel still ends with an error.
+func (t *Transfer) Close() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cancel != nil {
+		t.cancel()
+	}
+	if t.Conn == nil || t.Conn.Conn == nil {
+		return nil
+	}
+	if err := t.Conn.Close(); !errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	return nil
+}
 
 // In performs an incoming transfer with the server in a.
+// Read until the channel closes or call Close to stop the transfer early.
+// Discard the transfer on any error. Wait for the channel to close before
+// reusing the Transfer with a new connection.
+//
 // If you would like to set the source IP, or some other attribute
 // of a Dialer for a Transfer, you can do so by specifying the attributes
 // in the Transfer.Conn:
@@ -53,171 +96,374 @@ func (t *Transfer) tsigProvider() TsigProvider {
 //	dnscon := &dns.Conn{Conn:con}
 //	transfer = &dns.Transfer{Conn: dnscon}
 //	channel, err := transfer.In(message, master)
-func (t *Transfer) In(q *Msg, a string) (env chan *Envelope, err error) {
-	switch q.Question[0].Qtype {
-	case TypeAXFR, TypeIXFR:
+func (t *Transfer) In(q *Msg, a string) (chan *Envelope, error) {
+	if q == nil || len(q.Question) != 1 {
+		return nil, &Error{"expected one transfer question"}
+	}
+	state := xfrState{id: q.Id, question: q.Question[0]}
+	switch state.question.Qtype {
+	case TypeAXFR:
+	case TypeIXFR:
+		// RFC 1995 §3. Only the serial in the request SOA is needed.
+		if len(q.Ns) != 1 {
+			return nil, ErrSoa
+		}
+		soa, ok := q.Ns[0].(*SOA)
+		if !ok || soa == nil {
+			return nil, ErrSoa
+		}
+		state.serial = soa.Serial
 	default:
 		return nil, &Error{"unsupported question type"}
 	}
 
-	timeout := dnsTimeout
-	if t.DialTimeout != 0 {
-		timeout = t.DialTimeout
+	var deadline time.Time
+	if t.MaxDuration > 0 {
+		deadline = time.Now().Add(t.MaxDuration)
 	}
-
-	if t.Conn == nil {
-		if t.TLS != nil {
-			t.Conn, err = DialTimeoutWithTLS("tcp-tls", a, t.TLS, timeout)
-		} else {
-			t.Conn, err = DialTimeout("tcp", a, timeout)
-		}
-		if err != nil {
-			return nil, err
-		}
+	if err := t.connect(a, deadline); err != nil {
+		return nil, err
 	}
-
+	if err := t.SetWriteDeadline(xfrDeadline(t.WriteTimeout, deadline)); err != nil && t.MaxDuration > 0 {
+		_ = t.Close()
+		return nil, err
+	}
 	if err := t.WriteMsg(q); err != nil {
+		_ = t.Close()
 		return nil, err
 	}
 
-	env = make(chan *Envelope)
-	switch q.Question[0].Qtype {
-	case TypeAXFR:
-		go t.inAxfr(q, env)
-	case TypeIXFR:
-		go t.inIxfr(q, env)
-	}
-
+	// The slot guarantees delivery of the final error after Close.
+	env := make(chan *Envelope, 1)
+	go func() {
+		err := t.receive(&state, deadline, env)
+		t.tsigUnsignedBuf = nil
+		if err != nil && !t.send(env, &Envelope{Error: err}) {
+			// RFC 5936 §6. An incomplete zone must not look complete.
+			// Replace an envelope the caller has not taken.
+			select {
+			case <-env:
+			default:
+			}
+			env <- &Envelope{Error: err}
+		}
+		// Channel closure signals that the connection is closed too.
+		_ = t.Close()
+		close(env)
+	}()
 	return env, nil
 }
 
-func (t *Transfer) inAxfr(q *Msg, c chan *Envelope) {
-	first := true
-	defer func() {
-		// First close the connection, then the channel. This allows functions blocked on
-		// the channel to assume that the connection is closed and no further operations are
-		// pending when they resume.
-		t.Close()
-		close(c)
-	}()
-	timeout := dnsTimeout
-	if t.ReadTimeout != 0 {
-		timeout = t.ReadTimeout
+func xfrDeadline(timeout time.Duration, deadline time.Time) time.Time {
+	if timeout == 0 {
+		timeout = dnsTimeout
 	}
-	for {
-		t.Conn.SetReadDeadline(time.Now().Add(timeout))
-		in, err := t.ReadMsg()
-		if err != nil {
-			c <- &Envelope{nil, err}
-			return
-		}
-		if q.Id != in.Id {
-			c <- &Envelope{in.Answer, ErrId}
-			return
-		}
-		// RFC 5936 §2.2 Note e: every AXFR response message must carry NOERROR;
-		// any non-zero RCODE aborts the transfer.
-		if in.Rcode != RcodeSuccess {
-			c <- &Envelope{in.Answer, &Error{err: fmt.Sprintf(errXFR, in.Rcode)}}
-			return
-		}
-		if first {
-			if !isSOAFirst(in) {
-				c <- &Envelope{in.Answer, ErrSoa}
-				return
-			}
-			first = !first
-			// only one answer that is SOA, receive more
-			if len(in.Answer) == 1 {
-				t.tsigTimersOnly = true
-				c <- &Envelope{in.Answer, nil}
-				continue
-			}
-		}
+	d := time.Now().Add(timeout)
+	if !deadline.IsZero() && deadline.Before(d) {
+		return deadline
+	}
+	return d
+}
 
-		if !first {
-			t.tsigTimersOnly = true // Subsequent envelopes use this.
-			if isSOALast(in) {
-				if t.tsigProvider() != nil && !t.tsigLastMsgSigned {
-					c <- &Envelope{nil, ErrNoSig}
-					return
-				}
-				c <- &Envelope{in.Answer, nil}
-				return
+func (t *Transfer) connect(a string, deadline time.Time) error {
+	t.mu.Lock()
+	if t.done != nil && !t.stopped() {
+		t.mu.Unlock()
+		return &Error{"transfer already in progress"}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.done, t.cancel = ctx.Done(), cancel
+	conn := t.Conn
+	t.mu.Unlock()
+
+	if conn == nil {
+		var err error
+		conn, err = t.dial(ctx, a, deadline)
+		if err != nil {
+			cancel()
+			return err
+		}
+	}
+	if conn.Conn == nil {
+		cancel()
+		return ErrConnEmpty
+	}
+	if t.TLS != nil {
+		if c, ok := conn.Conn.(interface{ HandshakeContext(context.Context) error }); ok {
+			hsCtx := ctx
+			var hsCancel context.CancelFunc
+			if !deadline.IsZero() {
+				hsCtx, hsCancel = context.WithDeadline(ctx, deadline)
 			}
-			c <- &Envelope{in.Answer, nil}
+			err := c.HandshakeContext(hsCtx)
+			if hsCancel != nil {
+				hsCancel()
+			}
+			if err != nil {
+				cancel()
+				_ = conn.Close()
+				return err
+			}
+		}
+		// Offering dot does not guarantee that the server selected it.
+		var state tls.ConnectionState
+		if c, ok := conn.Conn.(interface{ ConnectionState() tls.ConnectionState }); ok {
+			state = c.ConnectionState()
+		}
+		if state.Version < tls.VersionTLS13 || state.NegotiatedProtocol != "dot" {
+			cancel()
+			_ = conn.Close()
+			return &Error{"XoT requires TLS 1.3 or later and ALPN dot"}
+		}
+	}
+	// Close may have interrupted dialing or the TLS handshake.
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	t.Conn = conn
+	return nil
+}
+
+func (t *Transfer) dial(ctx context.Context, a string, deadline time.Time) (*Conn, error) {
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	c := Client{Net: "tcp", DialTimeout: t.DialTimeout}
+	if t.TLS != nil {
+		// RFC 9103 §§7.1–7.2. Clone shares the protocol slice.
+		cfg := t.TLS.Clone()
+		cfg.MinVersion = max(cfg.MinVersion, tls.VersionTLS13)
+		if !slices.Contains(cfg.NextProtos, "dot") {
+			cfg.NextProtos = append([]string{"dot"}, cfg.NextProtos...)
+		}
+		c.Net, c.TLSConfig = "tcp-tls", cfg
+	}
+	return c.DialContext(ctx, a)
+}
+
+func (t *Transfer) send(c chan<- *Envelope, e *Envelope) bool {
+	// If a receiver starts draining after Close, both cases could be ready.
+	if t.stopped() {
+		return false
+	}
+	select {
+	case <-t.done:
+		return false
+	case c <- e:
+		return true
+	}
+}
+
+func (t *Transfer) receive(state *xfrState, deadline time.Time, c chan<- *Envelope) error {
+	signed := t.tsigProvider() != nil
+	var ends []int
+	readBy := xfrDeadline(t.ReadTimeout, deadline)
+	for n := 0; ; n++ {
+		if t.MaxMessages > 0 && n >= t.MaxMessages {
+			return &Error{"transfer message limit exceeded"}
+		}
+		// ReadMsg clears the prefix on a successful signature. Buffering
+		// the original frames bounds the backlog to 99 * MaxMsgSize bytes
+		// even when compression would expand the records substantially.
+		prefix := t.tsigUnsignedBuf
+		var in *Msg
+		err := t.SetReadDeadline(readBy)
+		if err == nil || t.MaxDuration == 0 {
+			in, err = t.ReadMsg()
+		}
+		if err != nil {
+			if len(ends) != 0 && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe)) {
+				return ErrNoSig
+			}
+			return err
+		}
+		t.tsigTimersOnly = true
+		last, err := state.accept(in)
+		if err != nil {
+			return err
+		}
+		if signed && !t.tsigLastMsgSigned {
+			if last {
+				return ErrNoSig
+			}
+			// ReadMsg enforces the limit in RFC 8945 §5.3.1.
+			ends = append(ends, len(t.tsigUnsignedBuf))
+		} else {
+			if err := t.deliver(c, prefix, ends, in); err != nil {
+				return err
+			}
+			ends = ends[:0]
+			if last {
+				return nil
+			}
+		}
+		// Padding alone must not extend the idle timeout.
+		if len(in.Answer) != 0 {
+			readBy = xfrDeadline(t.ReadTimeout, deadline)
 		}
 	}
 }
 
-func (t *Transfer) inIxfr(q *Msg, c chan *Envelope) {
-	var serial uint32 // The first serial seen is the current server serial
-	axfr := true
-	n := 0
-	qser := q.Ns[0].(*SOA).Serial
-	defer func() {
-		// First close the connection, then the channel. This allows functions blocked on
-		// the channel to assume that the connection is closed and no further operations are
-		// pending when they resume.
-		t.Close()
-		close(c)
-	}()
-	timeout := dnsTimeout
-	if t.ReadTimeout != 0 {
-		timeout = t.ReadTimeout
+// All frames in the prefix passed strict decoding and framing checks on
+// receipt. The current signature now authenticates them in wire order.
+func (t *Transfer) deliver(c chan<- *Envelope, prefix []byte, ends []int, in *Msg) error {
+	start := 0
+	for _, end := range ends {
+		var pending Msg
+		if err := pending.Unpack(prefix[start:end]); err != nil {
+			return err
+		}
+		if len(pending.Answer) != 0 && !t.send(c, &Envelope{RR: pending.Answer}) {
+			return net.ErrClosed
+		}
+		start = end
 	}
-	for {
-		t.SetReadDeadline(time.Now().Add(timeout))
-		in, err := t.ReadMsg()
+	if len(in.Answer) != 0 && !t.send(c, &Envelope{RR: in.Answer}) {
+		return net.ErrClosed
+	}
+	return nil
+}
+
+type xfrPhase uint8
+
+const (
+	xfrOpening xfrPhase = iota
+	xfrSecond
+	xfrFull
+	xfrDeleting
+	xfrAdding
+)
+
+// SOAs are values because a receiver may modify records as soon as they
+// are delivered. A difference sequence can span any number of messages.
+type xfrState struct {
+	id             uint16
+	question       Question
+	phase          xfrPhase
+	serial         uint32
+	opening, added SOA
+}
+
+func xfrCanonicalName(name string) string {
+	if strings.Contains(name, `\`) {
+		var buf [maxDomainNameWireOctets]byte
+		if n, err := PackDomainName(name, buf[:], 0, nil, false); err == nil {
+			if s, _, err := UnpackDomainName(buf[:n], 0); err == nil {
+				name = s
+			}
+		}
+	}
+	return CanonicalName(name)
+}
+
+// accept validates a whole message before delivering any of its records.
+// RFC 5936 §§2.2–2.2.4 and RFC 1035 §4.1.1 (Erratum 7587).
+func (s *xfrState) accept(m *Msg) (bool, error) {
+	if m.Id != s.id {
+		return false, ErrId
+	}
+	if !m.Response || m.Opcode != OpcodeQuery || m.Truncated {
+		return false, &Error{"invalid transfer response header"}
+	}
+	if m.Rcode != RcodeSuccess {
+		return false, &Error{err: fmt.Sprintf(errXFR, m.Rcode)}
+	}
+	if len(m.Question) != 0 {
+		q := m.Question[0]
+		if q.Qtype != s.question.Qtype || q.Qclass != s.question.Qclass || xfrCanonicalName(q.Name) != xfrCanonicalName(s.question.Name) {
+			return false, &Error{"transfer question mismatch"}
+		}
+	}
+	if len(m.Answer) == 0 {
+		if s.phase == xfrOpening {
+			return false, ErrSoa
+		}
+		// RFC 9103 §7.9.1. Empty messages can pad a transfer. They count
+		// towards MaxMessages and do not extend the idle timeout.
+		return false, nil
+	}
+	for i, rr := range m.Answer {
+		last, err := s.record(rr)
 		if err != nil {
-			c <- &Envelope{nil, err}
-			return
+			return false, err
 		}
-		if q.Id != in.Id {
-			c <- &Envelope{in.Answer, ErrId}
-			return
-		}
-		if in.Rcode != RcodeSuccess {
-			c <- &Envelope{in.Answer, &Error{err: fmt.Sprintf(errXFR, in.Rcode)}}
-			return
-		}
-		if n == 0 {
-			// Check if the returned answer is ok
-			if !isSOAFirst(in) {
-				c <- &Envelope{in.Answer, ErrSoa}
-				return
+		if last {
+			if i != len(m.Answer)-1 {
+				return false, &Error{"records after closing SOA"}
 			}
-			// This serial is important
-			serial = in.Answer[0].(*SOA).Serial
-			// Check if there are no changes in zone
-			if qser >= serial {
-				c <- &Envelope{in.Answer, nil}
-				return
-			}
+			return true, nil
 		}
-		// Now we need to check each message for SOA records, to see what we need to do
-		t.tsigTimersOnly = true
-		for _, rr := range in.Answer {
-			if v, ok := rr.(*SOA); ok {
-				if v.Serial == serial {
-					n++
-					// quit if it's a full axfr or the servers' SOA is repeated the third time
-					if axfr && n == 2 || n == 3 {
-						if t.tsigProvider() != nil && !t.tsigLastMsgSigned {
-							c <- &Envelope{nil, ErrNoSig}
-							return
-						}
-						c <- &Envelope{in.Answer, nil}
-						return
-					}
-				} else if axfr {
-					// it's an ixfr
-					axfr = false
-				}
-			}
-		}
-		c <- &Envelope{in.Answer, nil}
 	}
+	return false, nil
+}
+
+// RFC 1995 §§2, 4 and RFC 5936 §2.2. An IXFR starts with the current
+// SOA, then either a full zone or one or more old/new SOA pairs.
+func (s *xfrState) record(rr RR) (bool, error) {
+	soa, ok := rr.(*SOA)
+	if !ok {
+		switch s.phase {
+		case xfrOpening:
+			return false, ErrSoa
+		case xfrSecond:
+			s.phase = xfrFull
+		}
+		return false, nil
+	}
+	if soa.Hdr.Class != s.question.Qclass || xfrCanonicalName(soa.Hdr.Name) != xfrCanonicalName(s.question.Name) {
+		return false, ErrSoa
+	}
+	switch s.phase {
+	case xfrOpening:
+		s.opening = *soa
+		s.phase = xfrFull
+		if s.question.Qtype == TypeIXFR {
+			// RFC 1982 §3.2. Treat the undefined half-range as not newer.
+			d := soa.Serial - s.serial
+			if d == 0 || d >= 1<<31 {
+				return true, nil
+			}
+			s.phase = xfrSecond
+		}
+	case xfrSecond:
+		if soa.Serial == s.serial {
+			s.phase = xfrDeleting
+			break
+		}
+		fallthrough // An AXFR-style reply with only the two SOAs.
+	case xfrFull:
+		if !IsDuplicate(soa, &s.opening) {
+			return false, ErrSoa
+		}
+		return true, nil
+	case xfrDeleting:
+		// Each delta must advance within the remaining serial interval.
+		if d := soa.Serial - s.serial; d == 0 || d > s.opening.Serial-s.serial {
+			return false, ErrSoa
+		}
+		if soa.Serial == s.opening.Serial && !IsDuplicate(soa, &s.opening) {
+			return false, ErrSoa
+		}
+		s.added = *soa
+		s.serial = soa.Serial
+		s.phase = xfrAdding
+	case xfrAdding:
+		// The next deletion starts at the preceding addition, or the
+		// repeated current SOA ends the entire sequence.
+		if !IsDuplicate(soa, &s.added) {
+			return false, ErrSoa
+		}
+		if s.serial == s.opening.Serial {
+			return true, nil
+		}
+		s.phase = xfrDeleting
+	}
+	return false, nil
 }
 
 // Out performs an outgoing transfer with the client connecting in w.
@@ -338,16 +584,52 @@ func xfrMACSize(tsig *TSIG) int {
 	}
 }
 
+// The general RR decoders accept empty RDATA for dynamic updates and
+// can stop on field boundaries. IXFR allows partial RRsets, not partial
+// records (RFC 1995 §4, Erratum 3197).
+func validXfrRdata(rr RR, msg []byte) bool {
+	switch r := rr.(type) {
+	case *A, *AAAA, *NS, *CNAME, *PTR, *TXT:
+		// RFC 1035 §§3.3–3.4 and RFC 3596 §2.2.
+		return rr.Header().Rdlength != 0
+	case *MX:
+		return r.Mx != "" // RFC 1035 §3.3.9
+	case *SOA:
+		// RFC 1035 §3.3.13. Two possibly compressed names and five integers.
+		off, ok := skipName(msg, len(msg)-int(r.Hdr.Rdlength))
+		if !ok {
+			return false
+		}
+		off, ok = skipName(msg, off)
+		return ok && off+5*4 == len(msg)
+	case *TSIG:
+		// RFC 8945 §4.2. Algorithm name, fixed fields, MAC and other data.
+		off, ok := skipName(msg, len(msg)-int(r.Hdr.Rdlength))
+		return ok && off+16+int(r.MACSize)+int(r.OtherLen) == len(msg)
+	}
+	return true
+}
+
 // ReadMsg reads a message from the transfer connection t.
+// For TSIG transfers use In to receive only authenticated records. Unsigned
+// intermediate messages returned by ReadMsg await the next signature.
 func (t *Transfer) ReadMsg() (*Msg, error) {
-	m := new(Msg)
 	p := make([]byte, MaxMsgSize)
 	n, err := t.Read(p)
-	if err != nil && n == 0 {
+	if err != nil {
 		return nil, err
 	}
 	p = p[:n]
-	if err := m.Unpack(p); err != nil {
+	dh, off, err := unpackMsgHdr(p, 0)
+	if err != nil {
+		return nil, err
+	}
+	m := new(Msg)
+	m.setHdr(dh)
+	if err := m.unpack(dh, p, off, unpackTransfer); err != nil {
+		return nil, err
+	}
+	if err := m.checkSections(dh); err != nil {
 		return nil, err
 	}
 
@@ -398,11 +680,6 @@ func (t *Transfer) WriteMsg(m *Msg) error {
 func isSOAFirst(in *Msg) bool {
 	return len(in.Answer) > 0 &&
 		in.Answer[0].Header().Rrtype == TypeSOA
-}
-
-func isSOALast(in *Msg) bool {
-	return len(in.Answer) > 0 &&
-		in.Answer[len(in.Answer)-1].Header().Rrtype == TypeSOA
 }
 
 const errXFR = "bad xfr rcode: %d"

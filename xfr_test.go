@@ -106,6 +106,7 @@ func TestSingleEnvelopeXfrTLS(t *testing.T) {
 
 	tlsConfig := tls.Config{
 		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"dot"},
 	}
 	s, addrstr, _, err := RunLocalTLSServer(":0", &tlsConfig)
 	if err != nil {
