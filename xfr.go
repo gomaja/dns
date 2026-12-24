@@ -76,12 +76,6 @@ func (t *Transfer) In(q *Msg, a string) (env chan *Envelope, err error) {
 		}
 	}
 
-	t.tsigTimersOnly = false
-	t.tsigSignedFirst = false
-	t.tsigLastMsgSigned = false
-	t.tsigUnsignedCount = 0
-	t.tsigUnsignedBuf = nil
-
 	if err := t.WriteMsg(q); err != nil {
 		return nil, err
 	}
@@ -371,6 +365,9 @@ func (t *Transfer) ReadMsg() (*Msg, error) {
 			t.tsigLastMsgSigned = false
 			return m, nil
 		}
+		if err := t.checkTsig(m); err != nil {
+			return m, err
+		}
 		// Need to work on the original message p, as that was used to calculate the tsig.
 		err = tsigVerifyWithPrefix(t.tsigUnsignedBuf, p, tp, t.tsigRequestMAC, t.tsigTimersOnly, uint64(time.Now().Unix()))
 		if err == nil {
@@ -385,18 +382,17 @@ func (t *Transfer) ReadMsg() (*Msg, error) {
 }
 
 // WriteMsg writes a message through the transfer connection t.
-func (t *Transfer) WriteMsg(m *Msg) (err error) {
-	var out []byte
-	if ts, tp := m.IsTsig(), t.tsigProvider(); ts != nil && tp != nil {
-		out, t.tsigRequestMAC, err = TsigGenerateWithProvider(m, tp, t.tsigRequestMAC, t.tsigTimersOnly)
-	} else {
-		out, err = m.Pack()
+func (t *Transfer) WriteMsg(m *Msg) error {
+	if !m.Response {
+		// RFC 8945 §5.3.1: the first answer to each request must be signed,
+		// even when the connection or the Transfer is reused.
+		t.tsigTimersOnly = false
+		t.tsigSignedFirst = false
+		t.tsigLastMsgSigned = false
+		t.tsigUnsignedCount = 0
+		t.tsigUnsignedBuf = nil
 	}
-	if err != nil {
-		return err
-	}
-	_, err = t.Write(out)
-	return err
+	return t.writeMsg(m, t.tsigProvider(), t.tsigTimersOnly)
 }
 
 func isSOAFirst(in *Msg) bool {
