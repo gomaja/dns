@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"crypto"
 	"crypto/tls"
 	"fmt"
 	"time"
@@ -242,23 +243,105 @@ func (t *Transfer) inIxfr(q *Msg, c chan *Envelope) {
 //	w.Close() // close connection
 //
 // The server is responsible for sending the correct sequence of RRs through the channel ch.
+// Out splits large envelopes at record boundaries to fit the TCP message limit.
+// On an envelope or write error, Out discards the remaining envelopes until ch
+// is closed, then returns the error. The producer must always close ch.
 func (t *Transfer) Out(w ResponseWriter, q *Msg, ch chan *Envelope) error {
 	for x := range ch {
-		r := new(Msg)
-		// Compress?
-		r.SetReply(q)
+		err := x.Error
+		if err == nil {
+			err = writeXfrEnvelope(w, q, x.RR)
+		}
+		if err != nil {
+			for range ch {
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func writeXfrEnvelope(w ResponseWriter, q *Msg, records []RR) error {
+	for {
+		// Keep the question on every message (RFC 5936 §2.2.2).
+		r := new(Msg).SetReply(q)
 		r.Authoritative = true
-		// assume it fits TODO(miek): fix
-		r.Answer = append(r.Answer, x.RR...)
+		if opt := q.IsEdns0(); opt != nil {
+			// Include a fresh OPT on every response (RFC 6891 §§6.1.1,
+			// 6.2.3 and RFC 9103 §6.3.4). Copy the DO bit (RFC 6840 §5.6).
+			r.SetEdns0(max(opt.UDPSize(), MinMsgSize), opt.Do())
+		}
+		var macSize int
 		if tsig := q.IsTsig(); tsig != nil && w.TsigStatus() == nil {
 			r.SetTsig(tsig.Hdr.Name, tsig.Algorithm, tsig.Fudge, time.Now().Unix())
+			macSize = xfrMACSize(tsig)
 		}
+
+		// With compression off, RR lengths are additive. WriteMsg fills
+		// in the MAC after sizing. Split only between whole records
+		// (RFC 5936 §§2, 2.2 and RFC 1995 §4, Errata 3197).
+		n, err := xfrRecordCount(records, MaxMsgSize-r.Len()-macSize)
+		if err != nil {
+			return err
+		}
+		r.Answer = append(r.Answer, records[:n]...)
 		if err := w.WriteMsg(r); err != nil {
 			return err
 		}
+		// WriteMsg retains the prior MAC. Only the timers are included
+		// in subsequent signatures (RFC 8945 §5.3.1).
 		w.TsigTimersOnly(true)
+		records = records[n:]
+		if len(records) == 0 {
+			return nil
+		}
 	}
-	return nil
+}
+
+func xfrRecordCount(records []RR, limit int) (int, error) {
+	used := 0
+	for i, rr := range records {
+		if rr == nil {
+			return 0, &Error{err: "nil rr"}
+		}
+		size := Len(rr)
+		if size > limit {
+			// Len can overestimate escaped text. Check the actual wire
+			// length before rejecting a record that cannot fit on its own.
+			var err error
+			_, size, err = packRR(rr, make([]byte, MaxMsgSize), 0, compressionMap{}, false)
+			if err != nil {
+				return 0, err
+			}
+			if size > limit {
+				return 0, &Error{err: "transfer record too large"}
+			}
+		}
+		if used+size > limit {
+			return i, nil
+		}
+		used += size
+	}
+	return len(records), nil
+}
+
+// Reserve the full response digest even for a truncated request MAC
+// (RFC 8945 §5.2.2.1). For custom algorithms use the request's MAC size.
+func xfrMACSize(tsig *TSIG) int {
+	switch CanonicalName(tsig.Algorithm) {
+	case HmacSHA1:
+		return crypto.SHA1.Size()
+	case HmacSHA224:
+		return crypto.SHA224.Size()
+	case HmacSHA256:
+		return crypto.SHA256.Size()
+	case HmacSHA384:
+		return crypto.SHA384.Size()
+	case HmacSHA512:
+		return crypto.SHA512.Size()
+	default:
+		return int(tsig.MACSize)
+	}
 }
 
 // ReadMsg reads a message from the transfer connection t.
