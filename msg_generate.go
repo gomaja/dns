@@ -97,7 +97,17 @@ func main() {
 		st, _ := getTypeStruct(o.Type(), scope)
 
 		fmt.Fprintf(b, "func (rr *%s) pack(msg []byte, off int, compression compressionMap, compress bool) (off1 int, err error) {\n", name)
+		if name == "ISDN" {
+			fmt.Fprintln(b, "rdStart := off")
+		}
 		for i := 1; i < st.NumFields(); i++ {
+			if name == "ISDN" && st.Field(i).Name() == "SubAddress" {
+				fmt.Fprint(b, `// RFC 1183 §3.2. Preserve an omitted subaddress on re-pack.
+if rr.SubAddress == "" && off-rdStart == int(rr.Hdr.Rdlength) {
+	return off, nil
+}
+`)
+			}
 			o := func(s string) {
 				fmt.Fprintf(b, s, st.Field(i).Name())
 				fmt.Fprint(b, `if err != nil {
@@ -220,6 +230,12 @@ return off, fmt.Errorf("%s: %%w", err)
 `, err_name)
 			}
 
+			// Empty RDATA is handled by unpackRRWithHeader. From the
+			// second field on, a boundary is only legal in specific RRs.
+			if i > 1 && st.Tag(i) != `dns:"-"` {
+				writeBoundaryCheck(b, name, st.Field(i).Name(), st.Tag(i), st.Tag(i-1))
+			}
+
 			// size-* are special, because they reference a struct member we should use for the length.
 			if strings.HasPrefix(st.Tag(i), `dns:"size-`) {
 				structMember := structMember(st.Tag(i))
@@ -250,6 +266,10 @@ return off, err
 					o("rr.%s, off, err = unpackDataOpt(msg, off)\n")
 				case `dns:"nsec"`:
 					o("rr.%s, off, err = unpackDataNsec(msg, off)\n")
+					if name == "NSEC" || name == "NXT" {
+						// An all-zero bitmap would disappear on re-pack.
+						fmt.Fprintln(b, "if len(rr.TypeBitMap) == 0 { return off, errTruncatedRdata }")
+					}
 				case `dns:"pairs"`:
 					o("rr.%s, off, err = unpackDataSVCB(msg, off)\n")
 				case `dns:"domain-name"`:
@@ -306,13 +326,6 @@ return off, err
 			default:
 				log.Fatalln(name, st.Field(i).Name(), st.Tag(i))
 			}
-			// If we've hit len(msg) we return without error.
-			if i < st.NumFields()-1 {
-				fmt.Fprint(b, `if off == len(msg) {
-return off, nil
-	}
-`)
-			}
 		}
 		fmt.Fprintf(b, "return off, nil }\n\n")
 	}
@@ -329,6 +342,52 @@ return off, nil
 	fatalIfErr(err)
 	defer f.Close()
 	f.Write(res)
+}
+
+func writeBoundaryCheck(b *bytes.Buffer, name, field, tag, prev string) {
+	condition := "off == len(msg)"
+	switch name + "." + field {
+	case "ISDN.SubAddress": // RFC 1183 §3.2
+		fmt.Fprintln(b, "if off == len(msg) { return off, nil }")
+		return
+	case "NSEC.TypeBitMap", "NXT.TypeBitMap": // RFC 4034 §4.1.2
+		return // Check the decoded bitmap, including the all-zero case.
+	case "CSYNC.TypeBitMap", // RFC 7477 §2.1.1.2.1
+		"NSEC3.TypeBitMap",          // RFC 6840 §6.4
+		"HIP.RendezvousServers",     // RFC 8005 §5
+		"SVCB.Value", "HTTPS.Value": // RFC 9460 §2.2
+		// The collection unpackers accept an empty sequence.
+		return
+	case "CAA.Value": // RFC 8659 §4.1: only the tag must be nonempty.
+		condition = `rr.Tag == ""`
+	case "IPSECKEY.GatewayHost": // RFC 4025 §2.3
+		condition += " && rr.GatewayType != IPSECGatewayNone"
+	case "IPSECKEY.PublicKey": // RFC 4025 §2.4
+		condition += " && rr.Algorithm != 0"
+	case "AMTRELAY.GatewayHost": // RFC 8777 §§4.2.2–4.2.3
+		condition += " && rr.GatewayType&0x7f != AMTRELAYNone"
+	case "NSEC3.NextDomain": // RFC 5155 §3.1.6
+		condition += " || rr.HashLength == 0"
+	case "HIP.Hit": // RFC 8005 §5
+		condition += " || rr.HitLength == 0"
+	case "HIP.PublicKey": // RFC 8005 §5
+		condition = "rr.PublicKeyLength == 0"
+	case "ZONEMD.Digest": // RFC 8976 §§2.2.3–2.2.4
+		fmt.Fprint(b, `size := len(msg) - off
+if size < 12 || (rr.Hash == ZoneMDHashAlgSHA384 && size != 48) ||
+	(rr.Hash == ZoneMDHashAlgSHA512 && size != 64) {
+	return off, errTruncatedRdata
+}
+`)
+		return
+	default:
+		// The length-prefixed salt, key, MAC and other data fields
+		// may be empty. Their decoders check the declared size.
+		if strings.HasPrefix(tag, `dns:"size-`) || strings.HasPrefix(prev, `dns:"size-`) {
+			return
+		}
+	}
+	fmt.Fprintf(b, "if %s { return off, errTruncatedRdata }\n", condition)
 }
 
 // structMember will take a tag like dns:"size-base32:SaltLength" and return the last part of this string.

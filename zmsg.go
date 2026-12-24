@@ -375,9 +375,14 @@ func (rr *IPSECKEY) pack(msg []byte, off int, compression compressionMap, compre
 }
 
 func (rr *ISDN) pack(msg []byte, off int, compression compressionMap, compress bool) (off1 int, err error) {
+	rdStart := off
 	off, err = packString(rr.Address, msg, off)
 	if err != nil {
 		return off, err
+	}
+	// RFC 1183 §3.2. Preserve an omitted subaddress on re-pack.
+	if rr.SubAddress == "" && off-rdStart == int(rr.Hdr.Rdlength) {
+		return off, nil
 	}
 	off, err = packString(rr.SubAddress, msg, off)
 	if err != nil {
@@ -1249,7 +1254,7 @@ func (rr *AFSDB) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("AFSDB.Subtype: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Hostname, off, err = UnpackDomainName(msg, off)
 	if err != nil {
@@ -1267,17 +1272,14 @@ func (rr *AMTRELAY) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("AMTRELAY.Precedence: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.GatewayType, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("AMTRELAY.GatewayType: %w", err)
 	}
-	if off == len(msg) {
-		return off, nil
-	}
-	if off == len(msg) {
-		return off, nil
+	if off == len(msg) && rr.GatewayType&0x7f != AMTRELAYNone {
+		return off, errTruncatedRdata
 	}
 	rr.GatewayAddr, rr.GatewayHost, off, err = unpackIPSECGateway(msg, off, rr.GatewayType)
 	if err != nil {
@@ -1324,14 +1326,14 @@ func (rr *CAA) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("CAA.Flag: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Tag, off, err = unpackString(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("CAA.Tag: %w", err)
 	}
-	if off == len(msg) {
-		return off, nil
+	if rr.Tag == "" {
+		return off, errTruncatedRdata
 	}
 	rr.Value, off, err = unpackStringOctet(msg, off)
 	if err != nil {
@@ -1349,21 +1351,21 @@ func (rr *CDNSKEY) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("CDNSKEY.Flags: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Protocol, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("CDNSKEY.Protocol: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Algorithm, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("CDNSKEY.Algorithm: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.PublicKey, off, err = unpackStringBase64(msg, off, rdStart+int(rr.Hdr.Rdlength))
 	if err != nil {
@@ -1381,21 +1383,21 @@ func (rr *CDS) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("CDS.KeyTag: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Algorithm, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("CDS.Algorithm: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.DigestType, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("CDS.DigestType: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Digest, off, err = unpackStringHex(msg, off, rdStart+int(rr.Hdr.Rdlength))
 	if err != nil {
@@ -1413,21 +1415,21 @@ func (rr *CERT) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("CERT.Type: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.KeyTag, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("CERT.KeyTag: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Algorithm, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("CERT.Algorithm: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Certificate, off, err = unpackStringBase64(msg, off, rdStart+int(rr.Hdr.Rdlength))
 	if err != nil {
@@ -1456,14 +1458,11 @@ func (rr *CSYNC) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("CSYNC.Serial: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Flags, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("CSYNC.Flags: %w", err)
-	}
-	if off == len(msg) {
-		return off, nil
 	}
 	rr.TypeBitMap, off, err = unpackDataNsec(msg, off)
 	if err != nil {
@@ -1492,21 +1491,21 @@ func (rr *DLV) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("DLV.KeyTag: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Algorithm, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("DLV.Algorithm: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.DigestType, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("DLV.DigestType: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Digest, off, err = unpackStringHex(msg, off, rdStart+int(rr.Hdr.Rdlength))
 	if err != nil {
@@ -1535,21 +1534,21 @@ func (rr *DNSKEY) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("DNSKEY.Flags: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Protocol, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("DNSKEY.Protocol: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Algorithm, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("DNSKEY.Algorithm: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.PublicKey, off, err = unpackStringBase64(msg, off, rdStart+int(rr.Hdr.Rdlength))
 	if err != nil {
@@ -1567,21 +1566,21 @@ func (rr *DS) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("DS.KeyTag: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Algorithm, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("DS.Algorithm: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.DigestType, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("DS.DigestType: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Digest, off, err = unpackStringHex(msg, off, rdStart+int(rr.Hdr.Rdlength))
 	if err != nil {
@@ -1643,14 +1642,14 @@ func (rr *GPOS) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("GPOS.Longitude: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Latitude, off, err = unpackString(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("GPOS.Latitude: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Altitude, off, err = unpackString(msg, off)
 	if err != nil {
@@ -1668,7 +1667,7 @@ func (rr *HINFO) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("HINFO.Cpu: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Os, off, err = unpackString(msg, off)
 	if err != nil {
@@ -1686,25 +1685,28 @@ func (rr *HIP) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("HIP.HitLength: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.PublicKeyAlgorithm, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("HIP.PublicKeyAlgorithm: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.PublicKeyLength, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("HIP.PublicKeyLength: %w", err)
 	}
-	if off == len(msg) {
-		return off, nil
+	if off == len(msg) || rr.HitLength == 0 {
+		return off, errTruncatedRdata
 	}
 	rr.Hit, off, err = unpackStringHex(msg, off, off+int(rr.HitLength))
 	if err != nil {
 		return off, err
+	}
+	if rr.PublicKeyLength == 0 {
+		return off, errTruncatedRdata
 	}
 	rr.PublicKey, off, err = unpackStringBase64(msg, off, off+int(rr.PublicKeyLength))
 	if err != nil {
@@ -1726,14 +1728,11 @@ func (rr *HTTPS) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("HTTPS.Priority: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Target, off, err = UnpackDomainName(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("HTTPS.Target: %w", err)
-	}
-	if off == len(msg) {
-		return off, nil
 	}
 	rr.Value, off, err = unpackDataSVCB(msg, off)
 	if err != nil {
@@ -1751,31 +1750,28 @@ func (rr *IPSECKEY) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("IPSECKEY.Precedence: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.GatewayType, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("IPSECKEY.GatewayType: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Algorithm, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("IPSECKEY.Algorithm: %w", err)
 	}
-	if off == len(msg) {
-		return off, nil
-	}
-	if off == len(msg) {
-		return off, nil
+	if off == len(msg) && rr.GatewayType != IPSECGatewayNone {
+		return off, errTruncatedRdata
 	}
 	rr.GatewayAddr, rr.GatewayHost, off, err = unpackIPSECGateway(msg, off, rr.GatewayType)
 	if err != nil {
 		return off, fmt.Errorf("IPSECKEY.GatewayHost: %w", err)
 	}
-	if off == len(msg) {
-		return off, nil
+	if off == len(msg) && rr.Algorithm != 0 {
+		return off, errTruncatedRdata
 	}
 	rr.PublicKey, off, err = unpackStringBase64(msg, off, rdStart+int(rr.Hdr.Rdlength))
 	if err != nil {
@@ -1811,21 +1807,21 @@ func (rr *KEY) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("KEY.Flags: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Protocol, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("KEY.Protocol: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Algorithm, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("KEY.Algorithm: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.PublicKey, off, err = unpackStringBase64(msg, off, rdStart+int(rr.Hdr.Rdlength))
 	if err != nil {
@@ -1843,7 +1839,7 @@ func (rr *KX) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("KX.Preference: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Exchanger, off, err = UnpackDomainName(msg, off)
 	if err != nil {
@@ -1861,7 +1857,7 @@ func (rr *L32) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("L32.Preference: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Locator32, off, err = unpackDataA(msg, off)
 	if err != nil {
@@ -1879,7 +1875,7 @@ func (rr *L64) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("L64.Preference: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Locator64, off, err = unpackUint64(msg, off)
 	if err != nil {
@@ -1897,42 +1893,42 @@ func (rr *LOC) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("LOC.Version: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Size, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("LOC.Size: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.HorizPre, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("LOC.HorizPre: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.VertPre, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("LOC.VertPre: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Latitude, off, err = unpackUint32(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("LOC.Latitude: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Longitude, off, err = unpackUint32(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("LOC.Longitude: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Altitude, off, err = unpackUint32(msg, off)
 	if err != nil {
@@ -1950,7 +1946,7 @@ func (rr *LP) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("LP.Preference: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Fqdn, off, err = UnpackDomainName(msg, off)
 	if err != nil {
@@ -2012,7 +2008,7 @@ func (rr *MINFO) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("MINFO.Rmail: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Email, off, err = UnpackDomainName(msg, off)
 	if err != nil {
@@ -2041,7 +2037,7 @@ func (rr *MX) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("MX.Preference: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Mx, off, err = UnpackDomainName(msg, off)
 	if err != nil {
@@ -2059,35 +2055,35 @@ func (rr *NAPTR) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("NAPTR.Order: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Preference, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("NAPTR.Preference: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Flags, off, err = unpackString(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("NAPTR.Flags: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Service, off, err = unpackString(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("NAPTR.Service: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Regexp, off, err = unpackString(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("NAPTR.Regexp: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Replacement, off, err = UnpackDomainName(msg, off)
 	if err != nil {
@@ -2105,7 +2101,7 @@ func (rr *NID) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("NID.Preference: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.NodeID, off, err = unpackUint64(msg, off)
 	if err != nil {
@@ -2166,12 +2162,12 @@ func (rr *NSEC) unpack(msg []byte, off int) (off1 int, err error) {
 	if err != nil {
 		return off, fmt.Errorf("NSEC.NextDomain: %w", err)
 	}
-	if off == len(msg) {
-		return off, nil
-	}
 	rr.TypeBitMap, off, err = unpackDataNsec(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("NSEC.TypeBitMap: %w", err)
+	}
+	if len(rr.TypeBitMap) == 0 {
+		return off, errTruncatedRdata
 	}
 	return off, nil
 }
@@ -2185,28 +2181,25 @@ func (rr *NSEC3) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("NSEC3.Hash: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Flags, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("NSEC3.Flags: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Iterations, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("NSEC3.Iterations: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.SaltLength, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("NSEC3.SaltLength: %w", err)
-	}
-	if off == len(msg) {
-		return off, nil
 	}
 	rr.Salt, off, err = unpackStringHex(msg, off, off+int(rr.SaltLength))
 	if err != nil {
@@ -2216,8 +2209,8 @@ func (rr *NSEC3) unpack(msg []byte, off int) (off1 int, err error) {
 	if err != nil {
 		return off, fmt.Errorf("NSEC3.HashLength: %w", err)
 	}
-	if off == len(msg) {
-		return off, nil
+	if off == len(msg) || rr.HashLength == 0 {
+		return off, errTruncatedRdata
 	}
 	rr.NextDomain, off, err = unpackStringBase32(msg, off, off+int(rr.HashLength))
 	if err != nil {
@@ -2239,28 +2232,25 @@ func (rr *NSEC3PARAM) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("NSEC3PARAM.Hash: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Flags, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("NSEC3PARAM.Flags: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Iterations, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("NSEC3PARAM.Iterations: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.SaltLength, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("NSEC3PARAM.SaltLength: %w", err)
-	}
-	if off == len(msg) {
-		return off, nil
 	}
 	rr.Salt, off, err = unpackStringHex(msg, off, off+int(rr.SaltLength))
 	if err != nil {
@@ -2295,12 +2285,12 @@ func (rr *NXT) unpack(msg []byte, off int) (off1 int, err error) {
 	if err != nil {
 		return off, fmt.Errorf("NXT.NextDomain: %w", err)
 	}
-	if off == len(msg) {
-		return off, nil
-	}
 	rr.TypeBitMap, off, err = unpackDataNsec(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("NXT.TypeBitMap: %w", err)
+	}
+	if len(rr.TypeBitMap) == 0 {
+		return off, errTruncatedRdata
 	}
 	return off, nil
 }
@@ -2347,14 +2337,14 @@ func (rr *PX) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("PX.Preference: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Map822, off, err = UnpackDomainName(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("PX.Map822: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Mapx400, off, err = UnpackDomainName(msg, off)
 	if err != nil {
@@ -2394,21 +2384,21 @@ func (rr *RKEY) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("RKEY.Flags: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Protocol, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("RKEY.Protocol: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Algorithm, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("RKEY.Algorithm: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.PublicKey, off, err = unpackStringBase64(msg, off, rdStart+int(rr.Hdr.Rdlength))
 	if err != nil {
@@ -2426,7 +2416,7 @@ func (rr *RP) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("RP.Mbox: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Txt, off, err = UnpackDomainName(msg, off)
 	if err != nil {
@@ -2444,56 +2434,56 @@ func (rr *RRSIG) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("RRSIG.TypeCovered: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Algorithm, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("RRSIG.Algorithm: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Labels, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("RRSIG.Labels: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.OrigTtl, off, err = unpackUint32(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("RRSIG.OrigTtl: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Expiration, off, err = unpackUint32(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("RRSIG.Expiration: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Inception, off, err = unpackUint32(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("RRSIG.Inception: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.KeyTag, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("RRSIG.KeyTag: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.SignerName, off, err = UnpackDomainName(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("RRSIG.SignerName: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Signature, off, err = unpackStringBase64(msg, off, rdStart+int(rr.Hdr.Rdlength))
 	if err != nil {
@@ -2511,7 +2501,7 @@ func (rr *RT) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("RT.Preference: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Host, off, err = UnpackDomainName(msg, off)
 	if err != nil {
@@ -2529,56 +2519,56 @@ func (rr *SIG) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("SIG.TypeCovered: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Algorithm, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SIG.Algorithm: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Labels, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SIG.Labels: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.OrigTtl, off, err = unpackUint32(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SIG.OrigTtl: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Expiration, off, err = unpackUint32(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SIG.Expiration: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Inception, off, err = unpackUint32(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SIG.Inception: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.KeyTag, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SIG.KeyTag: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.SignerName, off, err = UnpackDomainName(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SIG.SignerName: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Signature, off, err = unpackStringBase64(msg, off, rdStart+int(rr.Hdr.Rdlength))
 	if err != nil {
@@ -2596,21 +2586,21 @@ func (rr *SMIMEA) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("SMIMEA.Usage: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Selector, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SMIMEA.Selector: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.MatchingType, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SMIMEA.MatchingType: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Certificate, off, err = unpackStringHex(msg, off, rdStart+int(rr.Hdr.Rdlength))
 	if err != nil {
@@ -2628,42 +2618,42 @@ func (rr *SOA) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("SOA.Ns: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Mbox, off, err = UnpackDomainName(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SOA.Mbox: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Serial, off, err = unpackUint32(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SOA.Serial: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Refresh, off, err = unpackUint32(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SOA.Refresh: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Retry, off, err = unpackUint32(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SOA.Retry: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Expire, off, err = unpackUint32(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SOA.Expire: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Minttl, off, err = unpackUint32(msg, off)
 	if err != nil {
@@ -2692,21 +2682,21 @@ func (rr *SRV) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("SRV.Priority: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Weight, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SRV.Weight: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Port, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SRV.Port: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Target, off, err = UnpackDomainName(msg, off)
 	if err != nil {
@@ -2724,14 +2714,14 @@ func (rr *SSHFP) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("SSHFP.Algorithm: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Type, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SSHFP.Type: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.FingerPrint, off, err = unpackStringHex(msg, off, rdStart+int(rr.Hdr.Rdlength))
 	if err != nil {
@@ -2749,14 +2739,11 @@ func (rr *SVCB) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("SVCB.Priority: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Target, off, err = UnpackDomainName(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("SVCB.Target: %w", err)
-	}
-	if off == len(msg) {
-		return off, nil
 	}
 	rr.Value, off, err = unpackDataSVCB(msg, off)
 	if err != nil {
@@ -2774,21 +2761,21 @@ func (rr *TA) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("TA.KeyTag: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Algorithm, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("TA.Algorithm: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.DigestType, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("TA.DigestType: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Digest, off, err = unpackStringHex(msg, off, rdStart+int(rr.Hdr.Rdlength))
 	if err != nil {
@@ -2806,7 +2793,7 @@ func (rr *TALINK) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("TALINK.PreviousName: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.NextName, off, err = UnpackDomainName(msg, off)
 	if err != nil {
@@ -2824,42 +2811,39 @@ func (rr *TKEY) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("TKEY.Algorithm: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Inception, off, err = unpackUint32(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("TKEY.Inception: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Expiration, off, err = unpackUint32(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("TKEY.Expiration: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Mode, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("TKEY.Mode: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Error, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("TKEY.Error: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.KeySize, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("TKEY.KeySize: %w", err)
-	}
-	if off == len(msg) {
-		return off, nil
 	}
 	rr.Key, off, err = unpackStringHex(msg, off, off+int(rr.KeySize))
 	if err != nil {
@@ -2868,9 +2852,6 @@ func (rr *TKEY) unpack(msg []byte, off int) (off1 int, err error) {
 	rr.OtherLen, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("TKEY.OtherLen: %w", err)
-	}
-	if off == len(msg) {
-		return off, nil
 	}
 	rr.OtherData, off, err = unpackStringHex(msg, off, off+int(rr.OtherLen))
 	if err != nil {
@@ -2888,21 +2869,21 @@ func (rr *TLSA) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("TLSA.Usage: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Selector, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("TLSA.Selector: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.MatchingType, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("TLSA.MatchingType: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Certificate, off, err = unpackStringHex(msg, off, rdStart+int(rr.Hdr.Rdlength))
 	if err != nil {
@@ -2920,28 +2901,25 @@ func (rr *TSIG) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("TSIG.Algorithm: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.TimeSigned, off, err = unpackUint48(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("TSIG.TimeSigned: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Fudge, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("TSIG.Fudge: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.MACSize, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("TSIG.MACSize: %w", err)
-	}
-	if off == len(msg) {
-		return off, nil
 	}
 	rr.MAC, off, err = unpackStringHex(msg, off, off+int(rr.MACSize))
 	if err != nil {
@@ -2952,21 +2930,18 @@ func (rr *TSIG) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("TSIG.OrigId: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Error, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("TSIG.Error: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.OtherLen, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("TSIG.OtherLen: %w", err)
-	}
-	if off == len(msg) {
-		return off, nil
 	}
 	rr.OtherData, off, err = unpackStringHex(msg, off, off+int(rr.OtherLen))
 	if err != nil {
@@ -3017,14 +2992,14 @@ func (rr *URI) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("URI.Priority: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Weight, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("URI.Weight: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Target, off, err = unpackStringOctet(msg, off)
 	if err != nil {
@@ -3053,21 +3028,23 @@ func (rr *ZONEMD) unpack(msg []byte, off int) (off1 int, err error) {
 		return off, fmt.Errorf("ZONEMD.Serial: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Scheme, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("ZONEMD.Scheme: %w", err)
 	}
 	if off == len(msg) {
-		return off, nil
+		return off, errTruncatedRdata
 	}
 	rr.Hash, off, err = unpackUint8(msg, off)
 	if err != nil {
 		return off, fmt.Errorf("ZONEMD.Hash: %w", err)
 	}
-	if off == len(msg) {
-		return off, nil
+	size := len(msg) - off
+	if size < 12 || (rr.Hash == ZoneMDHashAlgSHA384 && size != 48) ||
+		(rr.Hash == ZoneMDHashAlgSHA512 && size != 64) {
+		return off, errTruncatedRdata
 	}
 	rr.Digest, off, err = unpackStringHex(msg, off, rdStart+int(rr.Hdr.Rdlength))
 	if err != nil {
