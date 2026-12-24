@@ -345,7 +345,7 @@ func IsFqdn(s string) bool {
 	return (len(s)-i)%2 != 0
 }
 
-// IsRRset reports whether a set of RRs is a valid RRset as defined by RFC 2181.
+// IsRRset reports whether a set of RRs is a valid RRset as defined by RFC 2181 §5.
 // This means the RRs need to have the same type, name, and class.
 func IsRRset(rrset []RR) bool {
 	if len(rrset) == 0 {
@@ -355,7 +355,7 @@ func IsRRset(rrset []RR) bool {
 	baseH := rrset[0].Header()
 	for _, rr := range rrset[1:] {
 		curH := rr.Header()
-		if curH.Rrtype != baseH.Rrtype || curH.Class != baseH.Class || curH.Name != baseH.Name {
+		if curH.Rrtype != baseH.Rrtype || curH.Class != baseH.Class || !equalOwnerName(curH.Name, baseH.Name) {
 			// Mismatch between the records, so this is not a valid rrset for
 			// signing/verifying
 			return false
@@ -363,6 +363,22 @@ func IsRRset(rrset []RR) bool {
 	}
 
 	return true
+}
+
+// RFC 4343 §§2.1, 3 (Erratum 2647). Compare label octets, so that
+// equivalent escapes such as \. and \046 agree without losing label boundaries.
+func equalOwnerName(a, b string) bool {
+	a, b = Fqdn(a), Fqdn(b)
+	if equal(a, b) {
+		return true
+	}
+	if !strings.Contains(a, "\\") && !strings.Contains(b, "\\") {
+		return false
+	}
+	var aw, bw [maxDomainNameWireOctets]byte
+	an, aerr := PackDomainName(a, aw[:], 0, nil, false)
+	bn, berr := PackDomainName(b, bw[:], 0, nil, false)
+	return aerr == nil && berr == nil && equal(string(aw[:an]), string(bw[:bn]))
 }
 
 // Fqdn return the fully qualified domain name from s.

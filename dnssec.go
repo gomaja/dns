@@ -248,7 +248,10 @@ func (rr *RRSIG) Sign(k crypto.Signer, rrset []RR) error {
 	rr.TypeCovered = h0.Rrtype
 	rr.Labels = uint8(CountLabel(h0.Name))
 
-	if strings.HasPrefix(h0.Name, "*") {
+	// RFC 4034 §3.1.3 omits a leading asterisk label from the count. RFC 4592
+	// §2.1.1 defines it by its octets, so \* and \042 are the same label.
+	var owner [maxDomainNameWireOctets]byte
+	if _, err := PackDomainName(Fqdn(h0.Name), owner[:], 0, nil, false); err == nil && owner[0] == 1 && owner[1] == '*' {
 		rr.Labels-- // wildcard, remove from label count
 	}
 
@@ -388,7 +391,7 @@ func (rr *RRSIG) Verify(k *DNSKEY, rrset []RR) error {
 	if h0 := rrset[0].Header(); h0.Class != rr.Hdr.Class ||
 		h0.Rrtype != rr.TypeCovered ||
 		uint8(CountLabel(h0.Name)) < rr.Labels ||
-		!equal(h0.Name, rr.Hdr.Name) ||
+		!equalOwnerName(h0.Name, rr.Hdr.Name) ||
 		!IsSubDomain(signerName, CanonicalName(h0.Name)) {
 
 		return ErrRRset
@@ -600,6 +603,16 @@ func (p wireSlice) Less(i, j int) bool {
 	return bytes.Compare(p[i][ioff+10:], p[j][joff+10:]) < 0
 }
 
+// RFC 4034 §6.2(2). Fold ASCII after decoding escapes. In an uncompressed
+// name the label lengths are at most 63, so they are unaffected.
+func lowerWireName(name []byte) {
+	for i, b := range name {
+		if b >= 'A' && b <= 'Z' {
+			name[i] = b + ('a' - 'A')
+		}
+	}
+}
+
 // Return the raw signature data.
 func rawSignatureData(rrset []RR, s *RRSIG) (buf []byte, err error) {
 	wires := make(wireSlice, len(rrset))
@@ -608,13 +621,11 @@ func rawSignatureData(rrset []RR, s *RRSIG) (buf []byte, err error) {
 		h := r1.Header()
 		h.Ttl = s.OrigTtl
 		labels := SplitDomainName(h.Name)
-		// 6.2. Canonical RR Form. (4) - wildcards
+		// RFC 4035 §5.3.2. A wildcard at the root has no suffix labels.
 		if len(labels) > int(s.Labels) {
-			// Wildcard
-			h.Name = "*." + strings.Join(labels[len(labels)-int(s.Labels):], ".") + "."
+			h.Name = "*." + strings.Join(labels[len(labels)-int(s.Labels):], ".")
 		}
-		// RFC 4034: 6.2.  Canonical RR Form. (2) - domain name to lowercase
-		h.Name = CanonicalName(h.Name)
+		h.Name = Fqdn(h.Name)
 		// 6.2. Canonical RR Form. (3) - domain rdata to lowercase.
 		//   NS, MD, MF, CNAME, SOA, MB, MG, MR, PTR,
 		//   HINFO, MINFO, MX, RP, AFSDB, RT, SIG, PX, NXT, NAPTR, KX,
@@ -673,10 +684,11 @@ func rawSignatureData(rrset []RR, s *RRSIG) (buf []byte, err error) {
 		}
 		// 6.2. Canonical RR Form. (5) - origTTL
 		wire := make([]byte, Len(r1)+1) // +1 to be safe(r)
-		off, err1 := PackRR(r1, wire, 0, nil, false)
+		headerEnd, off, err1 := packRR(r1, wire, 0, compressionMap{}, false)
 		if err1 != nil {
 			return nil, err1
 		}
+		lowerWireName(wire[:headerEnd-10]) // exclude TYPE, CLASS, TTL and RDLENGTH
 		wire = wire[:off]
 		wires[i] = wire
 	}

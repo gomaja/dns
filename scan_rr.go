@@ -2,6 +2,7 @@ package dns
 
 import (
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -734,6 +735,15 @@ Altitude:
 	return nil
 }
 
+// decodeHexField decodes a hex field with a one-octet wire length.
+// Check the bound before allocation. DecodeString also rejects odd lengths.
+func decodeHexField(s string) ([]byte, error) {
+	if len(s) > 2*255 {
+		return nil, ErrRdata
+	}
+	return hex.DecodeString(s)
+}
+
 func (rr *HIP) parse(c *zlexer, o string) *ParseError {
 	// HitLength is not represented
 	l, _ := c.Next()
@@ -745,11 +755,13 @@ func (rr *HIP) parse(c *zlexer, o string) *ParseError {
 
 	c.Next()        // zBlank
 	l, _ = c.Next() // zString
-	if l.token == "" || l.err {
+	// RFC 8005 §§5.1, 6. The HIT length counts decoded octets.
+	hit, err := decodeHexField(l.token)
+	if l.err || err != nil || len(hit) == 0 {
 		return &ParseError{err: "bad HIP Hit", lex: l}
 	}
-	rr.Hit = l.token // This can not contain spaces, see RFC 5205 Section 6.
-	rr.HitLength = uint8(len(rr.Hit)) / 2
+	rr.Hit = l.token
+	rr.HitLength = uint8(len(hit))
 
 	c.Next()        // zBlank
 	l, _ = c.Next() // zString
@@ -1042,6 +1054,21 @@ func (rr *NSEC) parse(c *zlexer, o string) *ParseError {
 	return nil
 }
 
+// RFC 5155 §§3.2–3.3, 4.2–4.3. Only a single hyphen denotes an empty salt.
+func parseNSEC3Salt(l lex) (string, uint8, bool) {
+	if l.err || l.value != zString {
+		return "", 0, false
+	}
+	if l.token == "-" {
+		return "", 0, true
+	}
+	salt, err := decodeHexField(l.token)
+	if err != nil || len(salt) == 0 {
+		return "", 0, false
+	}
+	return l.token, uint8(len(salt)), true
+}
+
 func (rr *NSEC3) parse(c *zlexer, o string) *ParseError {
 	l, _ := c.Next()
 	i, e := strconv.ParseUint(l.token, 10, 8)
@@ -1065,12 +1092,10 @@ func (rr *NSEC3) parse(c *zlexer, o string) *ParseError {
 	rr.Iterations = uint16(i)
 	c.Next()
 	l, _ = c.Next()
-	if l.token == "" || l.err {
+	var valid bool
+	rr.Salt, rr.SaltLength, valid = parseNSEC3Salt(l)
+	if !valid {
 		return &ParseError{err: "bad NSEC3 Salt", lex: l}
-	}
-	if l.token != "-" {
-		rr.SaltLength = uint8(len(l.token)) / 2
-		rr.Salt = l.token
 	}
 
 	c.Next()
@@ -1130,9 +1155,10 @@ func (rr *NSEC3PARAM) parse(c *zlexer, o string) *ParseError {
 	rr.Iterations = uint16(i)
 	c.Next()
 	l, _ = c.Next()
-	if l.token != "-" {
-		rr.SaltLength = uint8(len(l.token) / 2)
-		rr.Salt = l.token
+	var valid bool
+	rr.Salt, rr.SaltLength, valid = parseNSEC3Salt(l)
+	if !valid {
+		return &ParseError{err: "bad NSEC3PARAM Salt", lex: l}
 	}
 	return slurpRemainder(c)
 }

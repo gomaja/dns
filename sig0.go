@@ -23,8 +23,11 @@ func (rr *SIG) Sign(k crypto.Signer, m *Msg) ([]byte, error) {
 
 	rr.Hdr = RR_Header{Name: ".", Rrtype: TypeSIG, Class: ClassANY, Ttl: 0}
 	rr.OrigTtl, rr.TypeCovered, rr.Labels = 0, 0, 0
+	rr.Signature = ""
 
-	buf := make([]byte, m.Len()+Len(rr))
+	// PackBuffer needs space for the uncompressed message even when
+	// the signed wire message uses compression.
+	buf := make([]byte, msgLenWithCompressionMap(m, nil)+Len(rr))
 	mbuf, err := m.PackBuffer(buf)
 	if err != nil {
 		return nil, err
@@ -64,7 +67,7 @@ func (rr *SIG) Sign(k crypto.Signer, m *Msg) ([]byte, error) {
 	rdlen := binary.BigEndian.Uint16(buf[rdoff:])
 	rdlen += uint16(len(signature))
 	binary.BigEndian.PutUint16(buf[rdoff:], rdlen)
-	// Adjust additional count
+	// RFC 2931 §3.1. Count the SIG only after signing the original header.
 	adc := binary.BigEndian.Uint16(buf[10:])
 	adc++
 	binary.BigEndian.PutUint16(buf[10:], adc)
@@ -86,65 +89,54 @@ func (rr *SIG) Verify(k *KEY, buf []byte) error {
 		return err
 	}
 
-	buflen := len(buf)
-	qdc := binary.BigEndian.Uint16(buf[4:])
-	anc := binary.BigEndian.Uint16(buf[6:])
-	auc := binary.BigEndian.Uint16(buf[8:])
-	adc := binary.BigEndian.Uint16(buf[10:])
-	offset := headerSize
-	for i := uint16(0); i < qdc && offset < buflen; i++ {
-		_, offset, err = UnpackDomainName(buf, offset)
-		if err != nil {
-			return err
-		}
-		// Skip past Type and Class
-		offset += 2 + 2
-	}
-	for i := uint16(1); i < anc+auc+adc && offset < buflen; i++ {
-		_, offset, err = UnpackDomainName(buf, offset)
-		if err != nil {
-			return err
-		}
-		// Skip past Type, Class and TTL
-		offset += 2 + 2 + 4
-		if offset+1 >= buflen {
-			continue
-		}
-		rdlen := binary.BigEndian.Uint16(buf[offset:])
-		offset += 2
-		offset += int(rdlen)
-	}
-	if offset >= buflen {
-		return &Error{err: "overflowing unpacking signed message"}
-	}
-
-	// offset should be just prior to SIG
-	bodyend := offset
-	// owner name SHOULD be root
-	_, offset, err = UnpackDomainName(buf, offset)
+	// RFC 2931 §3.1. The final Additional record must be the SIG(0).
+	dh, offset, err := unpackMsgHdr(buf, 0)
 	if err != nil {
 		return err
 	}
-	// Skip Type, Class, TTL, RDLen
-	offset += 2 + 2 + 4 + 2
-	sigstart := offset
-	// Skip Type Covered, Algorithm, Labels, Original TTL
-	offset += 2 + 1 + 1 + 4
-	if offset+4+4 >= buflen {
-		return &Error{err: "overflow unpacking signed message"}
+	if dh.Arcount == 0 {
+		return ErrNoSig
 	}
-	expire := binary.BigEndian.Uint32(buf[offset:])
-	offset += 4
-	incept := binary.BigEndian.Uint32(buf[offset:])
-	offset += 4
+	for range dh.Qdcount {
+		_, offset, err = unpackQuestion(buf, offset, true)
+		if err != nil {
+			return err
+		}
+	}
+	count := int(dh.Ancount) + int(dh.Nscount) + int(dh.Arcount)
+	for range count - 1 {
+		if offset == len(buf) {
+			return ErrShortRead
+		}
+		_, _, record, err := unpackHeader(buf, offset)
+		if err != nil {
+			return err
+		}
+		offset = len(record)
+	}
+
+	bodyend := offset
+	hdr, sigstart, record, err := unpackHeader(buf, offset)
+	if err != nil {
+		return err
+	}
+	if hdr.Rrtype != TypeSIG {
+		return ErrNoSig
+	}
+	// The fixed SIG fields take 18 octets, followed by the signer name.
+	if len(record) != len(buf) || hdr.Rdlength < 19 {
+		return ErrRdata
+	}
+	if binary.BigEndian.Uint16(buf[sigstart:]) != 0 {
+		return ErrNoSig
+	}
+	expire := binary.BigEndian.Uint32(buf[sigstart+8:])
+	incept := binary.BigEndian.Uint32(buf[sigstart+12:])
 	now := uint32(time.Now().Unix())
 	if now < incept || now > expire {
 		return ErrTime
 	}
-	// Skip key tag
-	offset += 2
-	var signername string
-	signername, offset, err = UnpackDomainName(buf, offset)
+	signername, sigend, err := UnpackDomainName(buf, sigstart+18)
 	if err != nil {
 		return err
 	}
@@ -153,14 +145,13 @@ func (rr *SIG) Verify(k *KEY, buf []byte) error {
 	if !equal(signername, k.Header().Name) {
 		return &Error{err: "signer name doesn't match key name"}
 	}
-	sigend := offset
+	// Hash the original 16-bit ARCOUNT without modifying the caller's buffer.
+	var arcount [2]byte
+	binary.BigEndian.PutUint16(arcount[:], dh.Arcount-1)
 	h.Write(buf[sigstart:sigend])
 	h.Write(buf[:10])
-	h.Write([]byte{
-		byte((adc - 1) << 8),
-		byte(adc - 1),
-	})
-	h.Write(buf[12:bodyend])
+	h.Write(arcount[:])
+	h.Write(buf[headerSize:bodyend])
 
 	hashed := h.Sum(nil)
 	sig := buf[sigend:]
