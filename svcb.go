@@ -130,29 +130,18 @@ func (rr *SVCB) parse(c *zlexer, o string) *ParseError {
 			} else {
 				key, value = l.token[:idx], l.token[idx+1:]
 
-				if value == "" {
-					// We have a key and an equality sign. Maybe we have nothing
-					// after "=" or we have a double quote.
+				// Look ahead without consuming the delimiter after a bare
+				// key=, especially the newline before the next record.
+				if value == "" && c.Peek().value == zQuote {
+					c.Next()
+					canHaveNextKey = false
 					l, _ = c.Next()
-					if l.value == zQuote {
-						// Only needed when value ends with double quotes.
-						// Any value starting with zQuote ends with it.
-						canHaveNextKey = false
-
+					if l.value == zString {
+						value = l.token
 						l, _ = c.Next()
-						switch l.value {
-						case zString:
-							// We have a value in double quotes.
-							value = l.token
-							l, _ = c.Next()
-							if l.value != zQuote {
-								return &ParseError{file: l.token, err: "SVCB unterminated value", lex: l}
-							}
-						case zQuote:
-							// There's nothing in double quotes.
-						default:
-							return &ParseError{file: l.token, err: "bad SVCB value", lex: l}
-						}
+					}
+					if l.value != zQuote {
+						return &ParseError{file: l.token, err: "SVCB unterminated value", lex: l}
 					}
 				}
 			}
@@ -253,13 +242,7 @@ type SVCBKeyValue interface {
 // "port" and "no-default-alpn" are mandatory by default if present,
 // so they shouldn't be included here.
 //
-// It is incumbent upon the user of this library to reject the RRSet if
-// or avoid constructing such an RRSet that:
-// - "mandatory" is included as one of the keys of mandatory
-// - no key is listed multiple times in mandatory
-// - all keys listed in mandatory are present
-// - escape sequences are not used in mandatory
-// - mandatory, when present, lists at least one key
+// The caller must ensure that all listed keys are present in the record.
 //
 // Basic use pattern for creating a mandatory option:
 //
@@ -284,11 +267,27 @@ func (s *SVCBMandatory) String() string {
 	return strings.Join(str, ",")
 }
 
+// RFC 9460 §8. The wire list is nonempty and strictly increasing.
+// Neither the mandatory key itself nor the reserved key is permitted.
+func validMandatoryCodes(codes []SVCBKey) bool {
+	prev := SVCB_MANDATORY
+	for _, code := range codes {
+		if code <= prev || code == svcb_RESERVED {
+			return false
+		}
+		prev = code
+	}
+	return len(codes) != 0
+}
+
 func (s *SVCBMandatory) pack() ([]byte, error) {
 	codes := cloneSlice(s.Code)
 	sort.Slice(codes, func(i, j int) bool {
 		return codes[i] < codes[j]
 	})
+	if !validMandatoryCodes(codes) {
+		return nil, errors.New("bad svcbmandatory: invalid key list")
+	}
 	b := make([]byte, 2*len(codes))
 	for i, e := range codes {
 		binary.BigEndian.PutUint16(b[2*i:], uint16(e))
@@ -302,8 +301,10 @@ func (s *SVCBMandatory) unpack(b []byte) error {
 	}
 	codes := make([]SVCBKey, 0, len(b)/2)
 	for i := 0; i < len(b); i += 2 {
-		// We assume strictly increasing order.
 		codes = append(codes, SVCBKey(binary.BigEndian.Uint16(b[i:])))
+	}
+	if !validMandatoryCodes(codes) {
+		return errors.New("bad svcbmandatory: invalid key list")
 	}
 	s.Code = codes
 	return nil
@@ -311,10 +312,15 @@ func (s *SVCBMandatory) unpack(b []byte) error {
 
 func (s *SVCBMandatory) parse(b string) error {
 	codes := make([]SVCBKey, 0, strings.Count(b, ",")+1)
-	for len(b) > 0 {
-		var key string
-		key, b, _ = strings.Cut(b, ",")
-		codes = append(codes, svcbStringToKey(key))
+	// Preserve the presentation order until pack sorts the wire list.
+	seen := make(map[SVCBKey]bool)
+	for key := range strings.SplitSeq(b, ",") {
+		code := svcbStringToKey(key)
+		if code == svcb_RESERVED || code == SVCB_MANDATORY || seen[code] {
+			return errors.New("bad svcbmandatory: invalid key list")
+		}
+		seen[code] = true
+		codes = append(codes, code)
 	}
 	s.Code = codes
 	return nil
@@ -329,7 +335,7 @@ func (s *SVCBMandatory) copy() SVCBKeyValue {
 }
 
 // SVCBAlpn pair is used to list supported connection protocols.
-// The user of this library must ensure that at least one protocol is listed when alpn is present.
+// RFC 9460 §7.1.1 requires at least one ID, each 1 to 255 octets long.
 // Protocol IDs can be found at:
 // https://www.iana.org/assignments/tls-extensiontype-values/tls-extensiontype-values.xhtml#alpn-protocol-ids
 // Basic use pattern for creating an alpn option:
@@ -391,6 +397,9 @@ func (s *SVCBAlpn) String() string {
 }
 
 func (s *SVCBAlpn) pack() ([]byte, error) {
+	if len(s.Alpn) == 0 {
+		return nil, errors.New("bad svcbalpn: empty protocol list")
+	}
 	// Liberally estimate the size of an alpn as 10 octets
 	b := make([]byte, 0, 10*len(s.Alpn))
 	for _, e := range s.Alpn {
@@ -407,10 +416,16 @@ func (s *SVCBAlpn) pack() ([]byte, error) {
 }
 
 func (s *SVCBAlpn) unpack(b []byte) error {
+	if len(b) == 0 {
+		return errors.New("bad svcbalpn: empty protocol list")
+	}
 	// Estimate the size of the smallest alpn as 4 bytes
 	alpn := make([]string, 0, len(b)/4)
 	for i := 0; i < len(b); {
 		length := int(b[i])
+		if length == 0 {
+			return errors.New("bad svcbalpn: empty alpn-id")
+		}
 		i++
 		if i+length > len(b) {
 			return errors.New("bad svcbalpn: alpn array overflowing")
@@ -423,11 +438,6 @@ func (s *SVCBAlpn) unpack(b []byte) error {
 }
 
 func (s *SVCBAlpn) parse(b string) error {
-	if len(b) == 0 {
-		s.Alpn = []string{}
-		return nil
-	}
-
 	alpn := []string{}
 	a := []byte{}
 	for p := 0; p < len(b); {
@@ -456,6 +466,9 @@ func (s *SVCBAlpn) parse(b string) error {
 			}
 			p += dq
 			c = dc
+		}
+		if len(a) == 255 {
+			return errors.New("bad svcbalpn: alpn-id too long")
 		}
 		a = append(a, c)
 	}

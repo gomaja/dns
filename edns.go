@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"sync/atomic"
 )
 
 // EDNS0 Option codes.
@@ -157,9 +158,20 @@ func (*OPT) parse(c *zlexer, origin string) *ParseError {
 
 func (rr *OPT) isDuplicate(r2 RR) bool { return false }
 
+// ttl returns the header TTL. The read is atomic because Pack may be storing
+// the extended RCODE of a shared message at the same time.
+func (rr *OPT) ttl() uint32 {
+	return atomic.LoadUint32(&rr.Hdr.Ttl)
+}
+
+// header returns a copy of the header that is safe to take during Pack.
+func (rr *OPT) header() RR_Header {
+	return RR_Header{rr.Hdr.Name, rr.Hdr.Rrtype, rr.Hdr.Class, rr.ttl(), rr.Hdr.Rdlength}
+}
+
 // Version returns the EDNS version used. Only zero is defined.
 func (rr *OPT) Version() uint8 {
-	return uint8(rr.Hdr.Ttl & 0x00FF0000 >> 16)
+	return uint8(rr.ttl() & 0x00FF0000 >> 16)
 }
 
 // SetVersion sets the version of EDNS. This is usually zero.
@@ -169,14 +181,27 @@ func (rr *OPT) SetVersion(v uint8) {
 
 // ExtendedRcode returns the EDNS extended RCODE field (the upper 8 bits of the TTL).
 func (rr *OPT) ExtendedRcode() int {
-	return int(rr.Hdr.Ttl&0xFF000000>>24) << 4
+	return int(rr.ttl()>>24) << 4
 }
 
 // SetExtendedRcode sets the EDNS extended RCODE field.
 //
 // If the RCODE is not an extended RCODE, will reset the extended RCODE field to 0.
 func (rr *OPT) SetExtendedRcode(v uint16) {
-	rr.Hdr.Ttl = rr.Hdr.Ttl&0x00FFFFFF | uint32(v>>4)<<24
+	rr.setExtendedRcode(v)
+}
+
+// RFC 6891 §6.1.3. Pack historically updates the caller's OPT. Publish
+// only the high octet, even when several goroutines first pack a reply,
+// and return this call's TTL for encoding without reading the header again.
+func (rr *OPT) setExtendedRcode(v uint16) uint32 {
+	for {
+		old := atomic.LoadUint32(&rr.Hdr.Ttl)
+		ttl := old&0x00ffffff | uint32(v>>4)<<24
+		if old == ttl || atomic.CompareAndSwapUint32(&rr.Hdr.Ttl, old, ttl) {
+			return ttl
+		}
+	}
 }
 
 // UDPSize returns the UDP buffer size.
@@ -191,7 +216,7 @@ func (rr *OPT) SetUDPSize(size uint16) {
 
 // Do returns the value of the DO (DNSSEC OK) bit.
 func (rr *OPT) Do() bool {
-	return rr.Hdr.Ttl&_DO == _DO
+	return rr.ttl()&_DO == _DO
 }
 
 // SetDo sets the DO (DNSSEC OK) bit.
@@ -211,7 +236,7 @@ func (rr *OPT) SetDo(do ...bool) {
 
 // Co returns the value of the CO (Compact Answers OK) bit.
 func (rr *OPT) Co() bool {
-	return rr.Hdr.Ttl&_CO == _CO
+	return rr.ttl()&_CO == _CO
 }
 
 // SetCo sets the CO (Compact Answers OK) bit.
@@ -231,7 +256,7 @@ func (rr *OPT) SetCo(co ...bool) {
 
 // Z returns the Z part of the OPT RR as a uint16 with only the 14 least significant bits used.
 func (rr *OPT) Z() uint16 {
-	return uint16(rr.Hdr.Ttl & 0x3FFF)
+	return uint16(rr.ttl() & 0x3FFF)
 }
 
 // SetZ sets the Z part of the OPT RR, note only the 14 least significant bits of z are used.

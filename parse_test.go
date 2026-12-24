@@ -829,8 +829,8 @@ func TestILNP(t *testing.T) {
 func TestGposEidNimloc(t *testing.T) {
 	dt := map[string]string{
 		"444433332222111199990123000000ff. NSAP-PTR foo.bar.com.": "444433332222111199990123000000ff.\t3600\tIN\tNSAP-PTR\tfoo.bar.com.",
-		"lillee. IN  GPOS -32.6882 116.8652 10.0":                 "lillee.\t3600\tIN\tGPOS\t-32.6882 116.8652 10.0",
-		"hinault. IN GPOS -22.6882 116.8652 250.0":                "hinault.\t3600\tIN\tGPOS\t-22.6882 116.8652 250.0",
+		"lillee. IN  GPOS -32.6882 116.8652 10.0":                 "lillee.\t3600\tIN\tGPOS\t\"-32.6882\" \"116.8652\" \"10.0\"",
+		"hinault. IN GPOS -22.6882 116.8652 250.0":                "hinault.\t3600\tIN\tGPOS\t\"-22.6882\" \"116.8652\" \"250.0\"",
 		"VENERA.   IN NIMLOC  75234159EAC457800920":               "VENERA.\t3600\tIN\tNIMLOC\t75234159EAC457800920",
 		"VAXA.     IN EID     3141592653589793":                   "VAXA.\t3600\tIN\tEID\t3141592653589793",
 	}
@@ -1159,13 +1159,17 @@ func TestPTR(t *testing.T) {
 }
 
 func TestDigit(t *testing.T) {
+	for _, owner := range []string{`miek\256.nl.`, `miek\257.nl.`} {
+		if _, err := NewRR(owner + ` 100 IN TXT "A"`); err == nil {
+			t.Errorf("accepted out-of-range escape in %s", owner)
+		}
+	}
+
 	tests := map[string]byte{
 		"miek\\000.nl. 100 IN TXT \"A\"": 0,
 		"miek\\001.nl. 100 IN TXT \"A\"": 1,
 		"miek\\254.nl. 100 IN TXT \"A\"": 254,
 		"miek\\255.nl. 100 IN TXT \"A\"": 255,
-		"miek\\256.nl. 100 IN TXT \"A\"": 0,
-		"miek\\257.nl. 100 IN TXT \"A\"": 1,
 		"miek\\004.nl. 100 IN TXT \"A\"": 4,
 	}
 	for s, i := range tests {

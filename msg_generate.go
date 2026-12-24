@@ -52,7 +52,9 @@ func getTypeStruct(t types.Type, scope *types.Scope) (*types.Struct, bool) {
 
 // loadModule retrieves package description for a given module.
 func loadModule(name string) (*types.Package, error) {
-	conf := packages.Config{Mode: packages.NeedTypes | packages.NeedTypesInfo}
+	// Load dependencies from source so the compiler's export data version
+	// cannot leave imported field types such as net.IP unresolved.
+	conf := packages.Config{Mode: packages.LoadAllSyntax}
 	pkgs, err := packages.Load(&conf, name)
 	if err != nil {
 		return nil, err
@@ -97,6 +99,14 @@ func main() {
 		st, _ := getTypeStruct(o.Type(), scope)
 
 		fmt.Fprintf(b, "func (rr *%s) pack(msg []byte, off int, compression compressionMap, compress bool) (off1 int, err error) {\n", name)
+		if name == "TXT" {
+			fmt.Fprint(b, `// RFC 1035 §3.3.14 requires at least one character-string.
+// UPDATE meta records have already been reduced to their header.
+if len(rr.Txt) == 0 {
+	return packTxtString("", msg, off)
+}
+`)
+		}
 		if name == "ISDN" {
 			fmt.Fprintln(b, "rdStart := off")
 		}
@@ -182,7 +192,9 @@ if rr.%s != "-" {
 				o("off, err = packStringAny(rr.%s, msg, off)\n")
 			case st.Tag(i) == `dns:"octet"`:
 				o("off, err = packStringOctet(rr.%s, msg, off)\n")
-			case st.Tag(i) == `dns:"ipsechost"` || st.Tag(i) == `dns:"amtrelayhost"`:
+			case st.Tag(i) == `dns:"amtrelayhost"`:
+				o("off, err = packAMTRelay(rr.GatewayAddr, rr.%s, msg, off, rr.relayType(), compression)\n")
+			case st.Tag(i) == `dns:"ipsechost"`:
 				o("off, err = packIPSECGateway(rr.GatewayAddr, rr.%s, msg, off, rr.GatewayType, compression, false)\n")
 			case st.Tag(i) == "":
 				switch st.Field(i).Type().(*types.Basic).Kind() {
@@ -287,7 +299,12 @@ return off, err
 			case `dns:"cdomain-name"`:
 				fallthrough
 			case `dns:"domain-name"`:
-				o("rr.%s, off, err = UnpackDomainName(msg, off)\n")
+				if (name == "SVCB" || name == "HTTPS") && st.Field(i).Name() == "Target" {
+					// RFC 9460 §2.2 requires an uncompressed TargetName.
+					o("rr.%s, off, err = unpackDomainName(msg, off, false)\n")
+				} else {
+					o("rr.%s, off, err = UnpackDomainName(msg, off)\n")
+				}
 			case `dns:"a"`:
 				o("rr.%s, off, err = unpackDataA(msg, off)\n")
 			case `dns:"aaaa"`:
@@ -306,7 +323,9 @@ return off, err
 				o("rr.%s, off, err = unpackStringAny(msg, off, rdStart + int(rr.Hdr.Rdlength))\n")
 			case `dns:"octet"`:
 				o("rr.%s, off, err = unpackStringOctet(msg, off)\n")
-			case `dns:"ipsechost"`, `dns:"amtrelayhost"`:
+			case `dns:"amtrelayhost"`:
+				o("rr.GatewayAddr, rr.%s, off, err = unpackAMTRelay(msg, off, rr.relayType())\n")
+			case `dns:"ipsechost"`:
 				o("rr.GatewayAddr, rr.%s, off, err = unpackIPSECGateway(msg, off, rr.GatewayType)\n")
 			case "":
 				switch st.Field(i).Type().(*types.Basic).Kind() {
@@ -365,7 +384,7 @@ func writeBoundaryCheck(b *bytes.Buffer, name, field, tag, prev string) {
 	case "IPSECKEY.PublicKey": // RFC 4025 §2.4
 		condition += " && rr.Algorithm != 0"
 	case "AMTRELAY.GatewayHost": // RFC 8777 §§4.2.2–4.2.3
-		condition += " && rr.GatewayType&0x7f != AMTRELAYNone"
+		condition += " && rr.relayType() != AMTRELAYNone"
 	case "NSEC3.NextDomain": // RFC 5155 §3.1.6
 		condition += " || rr.HashLength == 0"
 	case "HIP.Hit": // RFC 8005 §5

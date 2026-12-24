@@ -225,81 +225,27 @@ func (dns *Msg) popEdns0() *OPT {
 // the number of labels.  When false is returned the number of labels is not
 // defined.  Also note that this function is extremely liberal; almost any
 // string is a valid domain name as the DNS is 8 bit protocol. It checks if each
-// label fits in 63 characters and that the entire name will fit into the 255
+// label fits in 63 octets and that the entire name will fit into the 255
 // octet wire format limit.
 func IsDomainName(s string) (labels int, ok bool) {
-	// XXX: The logic in this function was copied from packDomainName and
-	// should be kept in sync with that function.
-
-	const lenmsg = 256
-
-	if len(s) == 0 { // Ok, for instance when dealing with update RR without any rdata.
+	if s == "." {
+		return 1, true
+	}
+	if s == "" {
 		return 0, false
 	}
 
-	s = Fqdn(s)
-
-	// Each dot ends a segment of the name. Except for escaped dots (\.), which
-	// are normal dots.
-
-	var (
-		off    int
-		begin  int
-		wasDot bool
-		escape bool
-	)
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '\\':
-			escape = !escape
-			if off+1 > lenmsg {
-				return labels, false
-			}
-
-			// check for \DDD
-			if isDDD(s[i+1:]) {
-				i += 3
-				begin += 3
-			} else {
-				i++
-				begin++
-			}
-
-			wasDot = false
-		case '.':
-			escape = false
-			if i == 0 && len(s) > 1 {
-				// leading dots are not legal except for the root zone
-				return labels, false
-			}
-
-			if wasDot {
-				// two dots back to back is not legal
-				return labels, false
-			}
-			wasDot = true
-
-			labelLen := i - begin
-			if labelLen >= 1<<6 { // top two bits of length must be clear
-				return labels, false
-			}
-
-			// off can already (we're in a loop) be bigger than lenmsg
-			// this happens when a name isn't fully qualified
-			off += 1 + labelLen
-			if off > lenmsg {
-				return labels, false
-			}
-
-			labels++
-			begin = i + 1
-		default:
-			escape = false
-			wasDot = false
+	// RFC 1035 §2.3.4. A relative name also needs its final root octet.
+	var label [63]byte
+	budget := maxDomainNameWireOctets - 1
+	for len(s) > 0 {
+		n, next, err := readDomainLabel(s, &label)
+		if err != nil || n+1 > budget {
+			return labels, false
 		}
-	}
-	if escape {
-		return labels, false
+		budget -= n + 1
+		labels++
+		s = s[next:]
 	}
 	return labels, true
 }

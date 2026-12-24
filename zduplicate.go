@@ -55,7 +55,7 @@ func (r1 *AMTRELAY) isDuplicate(_r2 RR) bool {
 	if r1.GatewayType != r2.GatewayType {
 		return false
 	}
-	switch r1.GatewayType {
+	switch r1.relayType() {
 	case IPSECGatewayIPv4, IPSECGatewayIPv6:
 		if !r1.GatewayAddr.Equal(r2.GatewayAddr) {
 			return false

@@ -1373,7 +1373,10 @@ func toAbsoluteName(name, origin string) (absolute string, ok bool) {
 	if origin == "" {
 		return "", false
 	}
-	return appendOrigin(name, origin), true
+	// RFC 1035 §§2.3.4, 5.1 (Erratum 563). The origin counts toward the wire limit.
+	absolute = appendOrigin(name, origin)
+	_, ok = IsDomainName(absolute)
+	return absolute, ok
 }
 
 func appendOrigin(name, origin string) string {
