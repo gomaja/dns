@@ -6,8 +6,10 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -196,9 +198,14 @@ func (c *Client) ExchangeWithConn(m *Msg, conn *Conn) (r *Msg, rtt time.Duration
 	return c.ExchangeWithConnContext(context.Background(), m, conn)
 }
 
-// ExchangeWithConnContext has the same behaviour as ExchangeWithConn and
-// additionally obeys deadlines from the passed Context.
+// ExchangeWithConnContext is like ExchangeWithConn but also observes context
+// cancellation and deadlines. It sets deadlines on co and requires exclusive
+// use of co during the exchange. Cancellation does not close co, but a TCP or
+// TLS co may then hold a late or partial reply and must not be reused.
 func (c *Client) ExchangeWithConnContext(ctx context.Context, m *Msg, co *Conn) (r *Msg, rtt time.Duration, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	opt := m.IsEdns0()
 	// If EDNS0 is used use that for size.
 	if opt != nil && opt.UDPSize() >= MinMsgSize {
@@ -213,7 +220,8 @@ func (c *Client) ExchangeWithConnContext(ctx context.Context, m *Msg, co *Conn) 
 	t := time.Now()
 	writeDeadline := t.Add(c.getTimeoutForRequest(c.writeTimeout()))
 	readDeadline := t.Add(c.getTimeoutForRequest(c.readTimeout()))
-	if deadline, ok := ctx.Deadline(); ok {
+	deadline, hasDeadline := ctx.Deadline()
+	if hasDeadline {
 		if deadline.Before(writeDeadline) {
 			writeDeadline = deadline
 		}
@@ -221,8 +229,30 @@ func (c *Client) ExchangeWithConnContext(ctx context.Context, m *Msg, co *Conn) 
 			readDeadline = deadline
 		}
 	}
-	co.SetWriteDeadline(writeDeadline)
-	co.SetReadDeadline(readDeadline)
+	_ = co.SetWriteDeadline(writeDeadline)
+	_ = co.SetReadDeadline(readDeadline)
+
+	if ctx.Done() != nil {
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			_ = co.SetDeadline(time.Unix(1, 0))
+			close(done)
+		})
+		defer func() {
+			if !stop() {
+				// Wait for SetDeadline before handing the connection back.
+				<-done
+				_ = co.SetDeadline(time.Time{})
+				if err != nil && r == nil {
+					err = ctx.Err()
+				}
+			} else if hasDeadline && errors.Is(err, os.ErrDeadlineExceeded) && !time.Now().Before(deadline) {
+				// The socket timer can fire just before the context timer.
+				_ = co.SetDeadline(time.Time{})
+				err = context.DeadlineExceeded
+			}
+		}()
+	}
 
 	co.TsigSecret, co.TsigProvider = c.TsigSecret, c.TsigProvider
 
@@ -231,15 +261,88 @@ func (c *Client) ExchangeWithConnContext(ctx context.Context, m *Msg, co *Conn) 
 	}
 
 	if isPacketConn(co.Conn) {
-		r, err = co.readMsg(&m.Id)
+		r, err = co.readUDPResponse(m.Id)
 	} else {
 		r, err = co.ReadMsg()
-		if err == nil && r.Id != m.Id {
-			err = ErrId
-		}
+	}
+	if err == nil {
+		err = checkResponse(m, r)
 	}
 	rtt = time.Since(t)
 	return r, rtt, err
+}
+
+func checkResponse(q, r *Msg) error {
+	switch {
+	case r.Id != q.Id:
+		return ErrId
+	case !r.Response:
+		return &Error{err: "not a response"}
+	case !matchQuestion(q, r):
+		return ErrQuestion
+	}
+	return nil
+}
+
+// RFC 5452 §9.1 and RFC 7766 §7 require matching the question, including
+// the class and type. RFC 9619 §4 limits QUERY to at most one question.
+func matchQuestion(q, r *Msg) bool {
+	if len(r.Question) == 0 && len(q.Question) != 0 {
+		return canOmitQuestion(q, r)
+	}
+	if len(q.Question) != len(r.Question) || (q.Opcode == OpcodeQuery && len(r.Question) > 1) {
+		return false
+	}
+	for i, want := range q.Question {
+		got := r.Question[i]
+		if want.Qtype != got.Qtype || want.Qclass != got.Qclass || !matchQuestionName(want.Name, got.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+// Some servers reject a request before decoding its question. As a
+// compatibility exception, accept only the diagnostics below, without
+// resource data. NOERROR, NXDOMAIN and SERVFAIL replies to ordinary queries
+// must echo the question.
+func canOmitQuestion(q, r *Msg) bool {
+	if len(r.Answer) != 0 || len(r.Ns) != 0 {
+		return false
+	}
+	// Allow one OPT (required for BADVERS, RFC 6891 §§6.1.1, 6.1.3)
+	// and a verified final TSIG (RFC 8945 §§5.3.2, 5.4).
+	extra := len(r.Extra)
+	if r.IsTsig() != nil {
+		extra--
+	}
+	if extra > 1 || (extra == 1 && r.IsEdns0() == nil) {
+		return false
+	}
+	// UPDATE may omit the entire Zone section (RFC 2136 §3.8).
+	if q.Opcode == OpcodeUpdate && r.Opcode == OpcodeUpdate {
+		return true
+	}
+	switch r.Rcode {
+	case RcodeFormatError, RcodeNotImplemented, RcodeRefused, RcodeBadVers, RcodeNotAuth:
+		return true
+	}
+	return false
+}
+
+func matchQuestionName(want, got string) bool {
+	// RFC 4343 §§2–3: fold ASCII letters only. Unpack normalizes escapes,
+	// so a query spelled with e.g. \046 may come back as \. (Erratum 2647).
+	if equal(want, got) {
+		return true
+	}
+	var wire [maxDomainNameWireOctets]byte
+	n, err := PackDomainName(want, wire[:], 0, nil, false)
+	if err != nil {
+		return false
+	}
+	name, _, err := UnpackDomainName(wire[:n], 0)
+	return err == nil && equal(name, got)
 }
 
 // ReadMsg reads a message from the connection co.
@@ -248,31 +351,47 @@ func (c *Client) ExchangeWithConnContext(ctx context.Context, m *Msg, co *Conn) 
 // error is returned there are no guarantees that the returned message is a
 // valid representation of the packet read.
 func (co *Conn) ReadMsg() (*Msg, error) {
-	return co.readMsg(nil)
+	p, err := co.ReadMsgHeader(nil)
+	if err != nil {
+		return nil, err
+	}
+	m := new(Msg)
+	if err := m.Unpack(p); err != nil {
+		return m, err
+	}
+	return m, co.verifyResponseTsig(m, p)
 }
 
-func (co *Conn) readMsg(udpID *uint16) (*Msg, error) {
+func (co *Conn) readUDPResponse(id uint16) (*Msg, error) {
+	p := make([]byte, max(co.UDPSize, MinMsgSize))
 	for {
-		p, err := co.ReadMsgHeader(nil)
+		n, err := co.Conn.Read(p)
 		if err != nil {
 			return nil, err
 		}
-		m := new(Msg)
-		if err := m.Unpack(p); err != nil {
-			return m, err
-		}
-		// A late UDP reply belongs to a different request and MAC.
-		if udpID != nil && m.Id != *udpID {
+		// RFC 1035 §§4.1.1 (Erratum 7587), 7.3. Discard stray datagrams
+		// before parsing their bodies or checking a different request's MAC.
+		if n < headerSize || binary.BigEndian.Uint16(p[:2]) != id || p[2]&0x80 == 0 {
 			continue
 		}
-		if err := co.checkTsig(m); err != nil {
+		m := new(Msg)
+		if err := m.Unpack(p[:n]); err != nil {
 			return m, err
 		}
-		if m.IsTsig() != nil {
-			err = TsigVerifyWithProvider(p, co.tsigProvider(), co.tsigRequestMAC, false)
-		}
-		return m, err
+		// Preserve the client's immediate TSIG error on a matching reply.
+		// RFC 8945 §5.4 recommends continuing to wait on verification failure.
+		return m, co.verifyResponseTsig(m, p[:n])
 	}
+}
+
+func (co *Conn) verifyResponseTsig(m *Msg, p []byte) error {
+	if err := co.checkTsig(m); err != nil {
+		return err
+	}
+	if m.IsTsig() != nil {
+		return TsigVerifyWithProvider(p, co.tsigProvider(), co.tsigRequestMAC, false)
+	}
+	return nil
 }
 
 // RFC 8945 §§5.3–5.4: a signed request requires an answer signed with
@@ -305,11 +424,7 @@ func (co *Conn) ReadMsgHeader(hdr *Header) ([]byte, error) {
 	)
 
 	if isPacketConn(co.Conn) {
-		if co.UDPSize > MinMsgSize {
-			p = make([]byte, co.UDPSize)
-		} else {
-			p = make([]byte, MinMsgSize)
-		}
+		p = make([]byte, max(co.UDPSize, MinMsgSize))
 		n, err = co.Read(p)
 	} else {
 		var length uint16
@@ -445,7 +560,7 @@ func Dial(network, address string) (conn *Conn, err error) {
 }
 
 // ExchangeContext performs a synchronous UDP query, like Exchange. It
-// additionally obeys deadlines from the passed Context.
+// additionally observes context cancellation and deadlines.
 func ExchangeContext(ctx context.Context, m *Msg, a string) (r *Msg, err error) {
 	client := Client{Net: "udp"}
 	r, _, err = client.ExchangeContext(ctx, m, a)
@@ -470,8 +585,8 @@ func ExchangeConn(c net.Conn, m *Msg) (r *Msg, err error) {
 		return nil, err
 	}
 	r, err = co.ReadMsg()
-	if err == nil && r.Id != m.Id {
-		err = ErrId
+	if err == nil {
+		err = checkResponse(m, r)
 	}
 	return r, err
 }
@@ -500,12 +615,20 @@ func DialTimeoutWithTLS(network, address string, tlsConfig *tls.Config, timeout 
 	return client.Dial(address)
 }
 
-// ExchangeContext acts like Exchange, but honors the deadline on the provided
-// context, if present. If there is both a context deadline and a configured
+// ExchangeContext acts like Exchange, but honors context cancellation
+// and deadlines. If there is both a context deadline and a configured
 // timeout on the client, the earliest of the two takes effect.
 func (c *Client) ExchangeContext(ctx context.Context, m *Msg, a string) (r *Msg, rtt time.Duration, err error) {
 	conn, err := c.DialContext(ctx, a)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		// The socket timer can fire just before the context timer.
+		var ne net.Error
+		if deadline, ok := ctx.Deadline(); ok && errors.As(err, &ne) && ne.Timeout() && !time.Now().Before(deadline) {
+			return nil, 0, context.DeadlineExceeded
+		}
 		return nil, 0, err
 	}
 	defer conn.Close()
