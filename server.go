@@ -3,7 +3,6 @@
 package dns
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -791,9 +790,7 @@ func (w *response) verifyTSIG(m []byte, t *TSIG) {
 		w.tsigStatus = ErrSecret
 		return
 	}
-	// Verification rewrites the ID and ARCOUNT. Keep the original wire
-	// message intact for MsgInvalidFunc.
-	w.tsigStatus = TsigVerifyWithProvider(bytes.Clone(m), w.tsigProvider, "", false)
+	w.tsigStatus = TsigVerifyWithProvider(m, w.tsigProvider, "", false)
 	w.tsigRequestMAC = t.MAC
 }
 

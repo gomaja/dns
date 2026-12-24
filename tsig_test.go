@@ -126,7 +126,6 @@ const (
 
 func TestTsigErrors(t *testing.T) {
 	// Helper shortcut to build wire-format test message.
-	// TsigVerify can modify the slice, so we need to create a new one for each test case below.
 	buildMsgData := func(tm uint64) []byte {
 		msgData, err := hex.DecodeString(fmt.Sprintf(wireMsg, tm))
 		if err != nil {

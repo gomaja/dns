@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -8,9 +9,19 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"hash"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+)
+
+var (
+	// ErrFormat indicates a malformed or misplaced TSIG record (FORMERR).
+	ErrFormat error = &Error{err: "malformed TSIG"}
+	// ErrTsigMACSize indicates an invalid TSIG MAC length or encoding (FORMERR).
+	ErrTsigMACSize error = &Error{err: "invalid TSIG MAC size"}
+	// ErrTsigTrunc indicates an authenticated MAC rejected by truncation policy (BADTRUNC).
+	ErrTsigTrunc error = &Error{err: "truncated TSIG MAC"}
 )
 
 // HMAC hashing codes. These are transmitted as domain names.
@@ -28,15 +39,18 @@ const (
 type TsigProvider interface {
 	// Generate is passed the DNS message to be signed and the partial TSIG RR. It returns the signature and nil, otherwise an error.
 	Generate(msg []byte, t *TSIG) ([]byte, error)
-	// Verify is passed the DNS message to be verified and the TSIG RR. If the signature is valid it will return nil, otherwise an error.
+	// Verify checks the MAC using the provider's algorithm and truncation policy.
+	// Return ErrTsigTrunc only if the received prefix was authenticated.
 	Verify(msg []byte, t *TSIG) error
 }
 
 type tsigHMACProvider string
 
 func (key tsigHMACProvider) Generate(msg []byte, t *TSIG) ([]byte, error) {
-	// If we barf here, the caller is to blame
 	rawsecret, err := fromBase64([]byte(key))
+	if len(rawsecret) == 0 {
+		return nil, ErrSecret
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -64,12 +78,22 @@ func (key tsigHMACProvider) Verify(msg []byte, t *TSIG) error {
 	if err != nil {
 		return err
 	}
+	// RFC 8945 §5.2.2.1 requires FORMERR below "the larger of 10 (octets)
+	// and half the length of the hash function in use" or above the full MAC.
+	size := int(t.MACSize)
+	if size < max(10, len(b)/2) || size > len(b) || len(t.MAC) != 2*size {
+		return ErrTsigMACSize
+	}
 	mac, err := hex.DecodeString(t.MAC)
 	if err != nil {
-		return err
+		return ErrTsigMACSize
 	}
-	if !hmac.Equal(b, mac) {
+	if !hmac.Equal(b[:size], mac) {
 		return ErrSig
+	}
+	// RFC 8945 §§5.2.4, 7. The built-in provider requires a full MAC.
+	if size < len(b) {
+		return ErrTsigTrunc
 	}
 	return nil
 }
@@ -154,41 +178,50 @@ type tsigWireFmt struct {
 	OtherData string `dns:"size-hex:OtherLen"`
 }
 
-// If we have the MAC use this type to convert it to wiredata. Section 3.4.3. Request MAC
+// RFC 8945 §4.3.1. Request MAC.
 type macWireFmt struct {
 	MACSize uint16
 	MAC     string `dns:"size-hex:MACSize"`
 }
 
-// 3.3. Time values used in TSIG calculations
+// RFC 8945 §4.3.3.1. Time values used in TSIG calculations.
 type timerWireFmt struct {
 	TimeSigned uint64 `dns:"uint48"`
 	Fudge      uint16
 }
 
-// TsigGenerate fills out the TSIG record attached to the message.
-// The message should contain a "stub" TSIG RR with the algorithm, key name
-// (owner name of the RR), time fudge (defaults to 300 seconds) and the current
-// time The TSIG MAC is saved in that Tsig RR. When TsigGenerate is called for
-// the first time requestMAC should be set to the empty string and timersOnly to
-// false.
+// TsigGenerate signs the message and removes its trailing TSIG stub.
+// It returns ErrNoSig if the last Additional record is not a TSIG.
+// A zero TimeSigned or Fudge defaults to the current time or 300 seconds,
+// respectively. For the first message, use an empty requestMAC and false
+// for timersOnly.
 func TsigGenerate(m *Msg, secret, requestMAC string, timersOnly bool) ([]byte, string, error) {
 	return TsigGenerateWithProvider(m, tsigHMACProvider(secret), requestMAC, timersOnly)
 }
 
 // TsigGenerateWithProvider is similar to TsigGenerate, but allows for a custom TsigProvider.
 func TsigGenerateWithProvider(m *Msg, provider TsigProvider, requestMAC string, timersOnly bool) ([]byte, string, error) {
-	if m.IsTsig() == nil {
-		panic("dns: TSIG not last RR in additional")
+	if m == nil || len(m.Extra) == 0 {
+		return nil, "", ErrNoSig
 	}
-
-	rr := m.Extra[len(m.Extra)-1].(*TSIG)
+	rr, ok := m.Extra[len(m.Extra)-1].(*TSIG)
+	if !ok || rr == nil || rr.Hdr.Rrtype != TypeTSIG {
+		return nil, "", ErrNoSig
+	}
 	m.Extra = m.Extra[0 : len(m.Extra)-1] // kill the TSIG from the msg
 	mbuf, err := m.Pack()
 	if err != nil {
 		return nil, "", err
 	}
 
+	if rr.Error != RcodeBadTime {
+		if rr.TimeSigned == 0 {
+			rr.TimeSigned = uint64(time.Now().Unix())
+		}
+		if rr.Fudge == 0 {
+			rr.Fudge = 300
+		}
+	}
 	buf, err := tsigBuffer(mbuf, rr, requestMAC, timersOnly)
 	if err != nil {
 		return nil, "", err
@@ -203,6 +236,9 @@ func TsigGenerateWithProvider(m *Msg, provider TsigProvider, requestMAC string, 
 
 	// Sign unless there is a key or MAC validation error (RFC 8945 5.3.2)
 	if rr.Error != RcodeBadKey && rr.Error != RcodeBadSig {
+		if provider == nil {
+			return nil, "", ErrSecret
+		}
 		mac, err := provider.Generate(buf, rr)
 		if err != nil {
 			return nil, "", err
@@ -224,9 +260,8 @@ func TsigGenerateWithProvider(m *Msg, provider TsigProvider, requestMAC string, 
 	return mbuf, t.MAC, nil
 }
 
-// TsigVerify verifies the TSIG on a message. If the signature does not
-// validate the returned error contains the cause. If the signature is OK, the
-// error is nil.
+// TsigVerify verifies the TSIG without modifying msg. It requires a full
+// HMAC and returns ErrTsigTrunc for an otherwise valid truncated MAC.
 func TsigVerify(msg []byte, secret, requestMAC string, timersOnly bool) error {
 	return tsigVerify(msg, tsigHMACProvider(secret), requestMAC, timersOnly, uint64(time.Now().Unix()))
 }
@@ -246,8 +281,20 @@ func tsigVerify(msg []byte, provider TsigProvider, requestMAC string, timersOnly
 func tsigVerifyWithPrefix(unsignedPrefix, msg []byte, provider TsigProvider, requestMAC string, timersOnly bool, now uint64) error {
 	// Strip the TSIG from the incoming msg
 	stripped, tsig, err := stripTsig(msg)
+	if err == errTsigPosition {
+		return ErrFormat
+	}
 	if err != nil {
 		return err
+	}
+	// RFC 8945 §§5.3.2, 5.4. An unsigned TSIG error cannot be authenticated. Key
+	// and MAC errors are always unsigned, and BIND never signs BADTRUNC.
+	if tsig.Error == RcodeBadKey || tsig.Error == RcodeBadSig ||
+		tsig.MACSize == 0 && msg[3]&0xf == RcodeNotAuth {
+		return ErrAuth
+	}
+	if provider == nil {
+		return ErrSecret
 	}
 
 	buf, err := tsigBufferWithPrefix(unsignedPrefix, stripped, tsig, requestMAC, timersOnly)
@@ -255,8 +302,20 @@ func tsigVerifyWithPrefix(unsignedPrefix, msg []byte, provider TsigProvider, req
 		return err
 	}
 
-	if err := provider.Verify(buf, tsig); err != nil {
+	// RFC 8945 §5.2 checks request time after authentication but before
+	// local truncation policy.
+	err = provider.Verify(buf, tsig)
+	if err != nil && err != ErrTsigTrunc {
 		return err
+	}
+	// RFC 8945 §5.2 checks the key first, so an empty MAC is rejected only
+	// here. No provider may accept one.
+	if tsig.MACSize == 0 {
+		return ErrTsigMACSize
+	}
+	// RFC 8945 §5.3.1. A timers-only MAC does not cover Error or Other Data.
+	if timersOnly && tsig.Error != 0 {
+		return ErrAuth
 	}
 
 	// Fudge factor works both ways. A message can arrive before it was signed because
@@ -269,7 +328,24 @@ func tsigVerifyWithPrefix(unsignedPrefix, msg []byte, provider TsigProvider, req
 	if uint64(tsig.Fudge) < ti {
 		return ErrTime
 	}
+	if err != nil {
+		return err
+	}
 
+	// RFC 8945 §§5.2.3, 5.4.3–5.4.4. BADTIME echoes the client's time.
+	// The server's 48-bit time is authenticated data, never a clock source.
+	switch tsig.Error {
+	case RcodeBadTime:
+		if tsig.OtherLen != 6 || len(tsig.OtherData) != 12 {
+			return ErrFormat
+		}
+		return ErrTime
+	case RcodeBadTrunc:
+		return ErrTsigTrunc
+	}
+	if tsig.Error != 0 || msg[3]&0xf == RcodeNotAuth {
+		return ErrAuth
+	}
 	return nil
 }
 
@@ -280,15 +356,6 @@ func tsigBuffer(msgbuf []byte, rr *TSIG, requestMAC string, timersOnly bool) ([]
 
 func tsigBufferWithPrefix(unsignedPrefix, msgbuf []byte, rr *TSIG, requestMAC string, timersOnly bool) ([]byte, error) {
 	var buf []byte
-	if rr.TimeSigned == 0 {
-		rr.TimeSigned = uint64(time.Now().Unix())
-	}
-	if rr.Fudge == 0 {
-		rr.Fudge = 300 // Standard (RFC) default.
-	}
-
-	// Replace message ID in header with original ID from TSIG
-	binary.BigEndian.PutUint16(msgbuf[0:2], rr.OrigId)
 
 	if requestMAC != "" {
 		m := new(macWireFmt)
@@ -330,16 +397,12 @@ func tsigBufferWithPrefix(unsignedPrefix, msgbuf []byte, rr *TSIG, requestMAC st
 		tsigvar = tsigvar[:n]
 	}
 
-	if requestMAC != "" {
-		x := append(buf, unsignedPrefix...)
-		x = append(x, msgbuf...)
-		buf = append(x, tsigvar...)
-	} else {
-		x := append([]byte(nil), unsignedPrefix...)
-		x = append(x, msgbuf...)
-		buf = append(x, tsigvar...)
-	}
-	return buf, nil
+	buf = slices.Grow(buf, len(unsignedPrefix)+len(msgbuf)+len(tsigvar))
+	buf = append(buf, unsignedPrefix...)
+	// RFC 8945 §4.3.2. Substitute the original ID only in the MAC input.
+	buf = binary.BigEndian.AppendUint16(buf, rr.OrigId)
+	buf = append(buf, msgbuf[2:]...)
+	return append(buf, tsigvar...), nil
 }
 
 var errTsigPosition = &Error{err: "TSIG must be unique and last in Additional"}
@@ -366,27 +429,50 @@ func stripTsig(msg []byte) ([]byte, *TSIG, error) {
 		if off == len(msg) {
 			return nil, nil, ErrShortRead
 		}
-		rr, next, err := UnpackRR(msg, off)
+		h, start, bounded, err := unpackHeader(msg, off)
+		if err != nil {
+			return nil, nil, err
+		}
+		if h.Rrtype == TypeTSIG {
+			if dh.Arcount == 0 || i != count-1 {
+				return nil, nil, errTsigPosition
+			}
+			if err := checkTsigLengths(bounded[start:]); err != nil {
+				return nil, nil, err
+			}
+		}
+		rr, next, err := UnpackRRWithHeader(h, bounded, start)
 		if err != nil {
 			return nil, nil, err
 		}
 		if t, ok := rr.(*TSIG); ok {
-			if dh.Arcount == 0 || i != count-1 {
-				return nil, nil, errTsigPosition
-			}
 			tsig = t
 			break
 		}
 		off = next
 	}
-	if dh.Arcount != 0 && int(dh.Bits&0xF) == RcodeNotAuth {
-		return nil, nil, ErrAuth
-	}
 	if tsig == nil {
 		return nil, nil, ErrNoSig
 	}
-	binary.BigEndian.PutUint16(msg[10:], dh.Arcount-1)
-	return msg[:off], tsig, nil
+	stripped := bytes.Clone(msg[:off])
+	binary.BigEndian.PutUint16(stripped[10:], dh.Arcount-1)
+	return stripped, tsig, nil
+}
+
+// RFC 8945 §4.2. Check the MAC boundary before the general RR decoder
+// can interpret misplaced MAC octets as Original ID, Error or Other Len.
+func checkTsigLengths(rdata []byte) error {
+	off, ok := skipName(rdata, 0)
+	if !ok || len(rdata)-off < 10 {
+		return ErrFormat
+	}
+	// Time Signed (6), Fudge (2), MAC Size (2), MAC, then three uint16s.
+	macSize := int(binary.BigEndian.Uint16(rdata[off+8:]))
+	other := off + 10 + macSize + 6
+	if other > len(rdata) || int(binary.BigEndian.Uint16(rdata[other-2:])) != len(rdata)-other {
+		return ErrTsigMACSize
+	}
+	return nil
 }
 
 // Translate the TSIG time signed into a date. There is no

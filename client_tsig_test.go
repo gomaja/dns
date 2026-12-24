@@ -86,6 +86,8 @@ func TestClientTsigResponse(t *testing.T) {
 		{"unsigned NOTAUTH", "", "", RcodeNotAuth, 0, false, ErrNoSig},
 		{"BADKEY", "axfr.", HmacSHA256, RcodeNotAuth, RcodeBadKey, false, ErrAuth},
 		{"BADSIG", "axfr.", HmacSHA256, RcodeNotAuth, RcodeBadSig, false, ErrAuth},
+		{"signed BADTRUNC", "axfr.", HmacSHA256, RcodeNotAuth, RcodeBadTrunc, false, ErrTsigTrunc},
+		{"unsigned BADTRUNC", "axfr.", HmacSHA256, RcodeNotAuth, RcodeBadTrunc, true, ErrAuth},
 		{"different configured key", "other.", HmacSHA256, RcodeSuccess, 0, false, ErrKey},
 		{"different algorithm", "axfr.", HmacSHA512, RcodeSuccess, 0, false, ErrKeyAlg},
 		{"missing request MAC", "axfr.", HmacSHA256, RcodeSuccess, 0, true, ErrSig},
@@ -103,6 +105,17 @@ func TestClientTsigResponse(t *testing.T) {
 				}
 				r.SetTsig(tc.key, tc.algorithm, 300, time.Now().Unix())
 				r.IsTsig().Error = tc.tsigError
+				if tc.tsigError == RcodeBadTrunc && tc.omitRequestMAC {
+					wire, err := r.Pack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if _, err := w.Write(wire); err != nil {
+						t.Error(err)
+					}
+					return
+				}
 				mac := q.IsTsig().MAC
 				if tc.omitRequestMAC {
 					mac = ""
