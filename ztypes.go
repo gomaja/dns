@@ -293,13 +293,13 @@ func (rr *AMTRELAY) len(off int, compression map[string]struct{}) int {
 	l := rr.Hdr.len(off, compression)
 	l++ // Precedence
 	l++ // GatewayType
-	switch rr.GatewayType {
+	switch rr.relayType() {
 	case AMTRELAYIPv4:
 		l += net.IPv4len
 	case AMTRELAYIPv6:
 		l += net.IPv6len
 	case AMTRELAYHost:
-		l += len(rr.GatewayHost) + 1
+		l += domainNameLen(rr.GatewayHost, off+l, compression, false)
 	}
 	return l
 }
@@ -329,7 +329,7 @@ func (rr *CAA) len(off int, compression map[string]struct{}) int {
 	l := rr.Hdr.len(off, compression)
 	l++ // Flag
 	l += len(rr.Tag) + 1
-	l += len(rr.Value)
+	l += escapedStringLen(rr.Value)
 	return l
 }
 
@@ -404,9 +404,9 @@ func (rr *GID) len(off int, compression map[string]struct{}) int {
 
 func (rr *GPOS) len(off int, compression map[string]struct{}) int {
 	l := rr.Hdr.len(off, compression)
-	l += len(rr.Longitude) + 1
-	l += len(rr.Latitude) + 1
-	l += len(rr.Altitude) + 1
+	l += escapedStringLen(rr.Longitude) + 1
+	l += escapedStringLen(rr.Latitude) + 1
+	l += escapedStringLen(rr.Altitude) + 1
 	return l
 }
 
@@ -787,6 +787,9 @@ func (rr *TSIG) len(off int, compression map[string]struct{}) int {
 
 func (rr *TXT) len(off int, compression map[string]struct{}) int {
 	l := rr.Hdr.len(off, compression)
+	if len(rr.Txt) == 0 {
+		return l + 1
+	}
 	for _, x := range rr.Txt {
 		l += len(x) + 1
 	}
@@ -809,13 +812,13 @@ func (rr *URI) len(off int, compression map[string]struct{}) int {
 	l := rr.Hdr.len(off, compression)
 	l += 2 // Priority
 	l += 2 // Weight
-	l += len(rr.Target)
+	l += escapedStringLen(rr.Target)
 	return l
 }
 
 func (rr *X25) len(off int, compression map[string]struct{}) int {
 	l := rr.Hdr.len(off, compression)
-	l += len(rr.PSDNAddress) + 1
+	l += escapedStringLen(rr.PSDNAddress) + 1
 	return l
 }
 
@@ -1143,7 +1146,7 @@ func (rr *OPT) copy() RR {
 	for i, e := range rr.Option {
 		Option[i] = e.copy()
 	}
-	return &OPT{rr.Hdr, Option}
+	return &OPT{rr.header(), Option}
 }
 
 func (rr *PTR) copy() RR {

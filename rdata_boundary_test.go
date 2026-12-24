@@ -175,6 +175,11 @@ func TestRdataBoundaries(t *testing.T) {
 				if n < len(f.data) {
 					accepted++
 				}
+				if typ == TypeTXT && n == 0 {
+					// Accept empty DNS-SD input (RFC 6763 §6.1), but emit
+					// one empty character-string (RFC 1035 §3.3.14).
+					wire = boundaryWire(OpcodeQuery, 7, TypeTXT, ClassINET, []byte{0})
+				}
 				out, err := m.Pack()
 				if err != nil {
 					t.Errorf("repack %d: %v", n, err)
@@ -393,6 +398,7 @@ func TestRdataConditionalFields(t *testing.T) {
 }
 
 func FuzzRdataRoundTrip(f *testing.F) {
+	f.Add(boundaryWire(OpcodeQuery, 7, TypeTXT, ClassINET, nil))
 	for typ, fixture := range boundaryFixtures(f) {
 		f.Add(boundaryWire(OpcodeQuery, 7, typ, ClassINET, fixture.data))
 		f.Add(boundaryWire(OpcodeUpdate, 7, typ, ClassNONE, nil))
@@ -414,13 +420,22 @@ func FuzzRdataRoundTrip(f *testing.F) {
 		if err := next.Unpack(out); err != nil {
 			t.Fatalf("re-unpack: %v", err)
 		}
+		answer, authority := m.rrSections()
 		for i, before := range [][]RR{m.Answer, m.Ns, m.Extra} {
+			section := [...]rrSection{answer, authority, ordinaryRR}[i]
 			after := [][]RR{next.Answer, next.Ns, next.Extra}[i]
 			if len(before) != len(after) {
 				t.Fatalf("section %d changed size", i)
 			}
 			for j, rr := range before {
-				if noRdata(*rr.Header()) != noRdata(*after[j].Header()) {
+				h := rr.Header()
+				if h.Rrtype == TypeTXT && noRdata(*h) && !section.meta(h) {
+					if txt := after[j].(*TXT); txt.Hdr.Rdlength != 1 || len(txt.Txt) != 1 || txt.Txt[0] != "" {
+						t.Fatalf("section %d RR %d missing empty TXT string", i, j)
+					}
+					continue
+				}
+				if noRdata(*h) != noRdata(*after[j].Header()) {
 					t.Fatalf("section %d RR %d changed RDATA presence", i, j)
 				}
 			}

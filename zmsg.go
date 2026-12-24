@@ -43,7 +43,7 @@ func (rr *AMTRELAY) pack(msg []byte, off int, compression compressionMap, compre
 	if err != nil {
 		return off, err
 	}
-	off, err = packIPSECGateway(rr.GatewayAddr, rr.GatewayHost, msg, off, rr.GatewayType, compression, false)
+	off, err = packAMTRelay(rr.GatewayAddr, rr.GatewayHost, msg, off, rr.relayType(), compression)
 	if err != nil {
 		return off, err
 	}
@@ -1154,6 +1154,11 @@ func (rr *TSIG) pack(msg []byte, off int, compression compressionMap, compress b
 }
 
 func (rr *TXT) pack(msg []byte, off int, compression compressionMap, compress bool) (off1 int, err error) {
+	// RFC 1035 §3.3.14 requires at least one character-string.
+	// UPDATE meta records have already been reduced to their header.
+	if len(rr.Txt) == 0 {
+		return packTxtString("", msg, off)
+	}
 	off, err = packStringTxt(rr.Txt, msg, off)
 	if err != nil {
 		return off, err
@@ -1278,10 +1283,10 @@ func (rr *AMTRELAY) unpack(msg []byte, off int) (off1 int, err error) {
 	if err != nil {
 		return off, fmt.Errorf("AMTRELAY.GatewayType: %w", err)
 	}
-	if off == len(msg) && rr.GatewayType&0x7f != AMTRELAYNone {
+	if off == len(msg) && rr.relayType() != AMTRELAYNone {
 		return off, errTruncatedRdata
 	}
-	rr.GatewayAddr, rr.GatewayHost, off, err = unpackIPSECGateway(msg, off, rr.GatewayType)
+	rr.GatewayAddr, rr.GatewayHost, off, err = unpackAMTRelay(msg, off, rr.relayType())
 	if err != nil {
 		return off, fmt.Errorf("AMTRELAY.GatewayHost: %w", err)
 	}
@@ -1730,7 +1735,7 @@ func (rr *HTTPS) unpack(msg []byte, off int) (off1 int, err error) {
 	if off == len(msg) {
 		return off, errTruncatedRdata
 	}
-	rr.Target, off, err = UnpackDomainName(msg, off)
+	rr.Target, off, err = unpackDomainName(msg, off, false)
 	if err != nil {
 		return off, fmt.Errorf("HTTPS.Target: %w", err)
 	}
@@ -2741,7 +2746,7 @@ func (rr *SVCB) unpack(msg []byte, off int) (off1 int, err error) {
 	if off == len(msg) {
 		return off, errTruncatedRdata
 	}
-	rr.Target, off, err = UnpackDomainName(msg, off)
+	rr.Target, off, err = unpackDomainName(msg, off, false)
 	if err != nil {
 		return off, fmt.Errorf("SVCB.Target: %w", err)
 	}

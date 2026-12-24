@@ -438,7 +438,7 @@ type X25 struct {
 }
 
 func (rr *X25) String() string {
-	return rr.Hdr.String() + rr.PSDNAddress
+	return rr.Hdr.String() + sprintTxt([]string{rr.PSDNAddress})
 }
 
 // ISDN RR. See RFC 1183, Section 3.2.
@@ -671,25 +671,27 @@ func isDomainNameLabelSpecial(b byte) bool {
 	return false
 }
 
+// nextByte returns an octet and its presentation length, or zero length
+// for an invalid escape. RFC 1035 §5.1 and RFC 4343 §2.1.
 func nextByte(s string, offset int) (byte, int) {
 	if offset >= len(s) {
 		return 0, 0
 	}
 	if s[offset] != '\\' {
-		// not an escape sequence
 		return s[offset], 1
 	}
-	switch len(s) - offset {
-	case 1: // dangling escape
+	s = s[offset+1:]
+	if len(s) == 0 {
 		return 0, 0
-	case 2, 3: // too short to be \ddd
-	default: // maybe \ddd
-		if isDDD(s[offset+1:]) {
-			return dddToByte(s[offset+1:]), 4
-		}
 	}
-	// not \ddd, just an RFC 1035 "quoted" character
-	return s[offset+1], 2
+	if isDDD(s) {
+		v := int(s[0]-'0')*100 + int(s[1]-'0')*10 + int(s[2]-'0')
+		if v > 255 {
+			return 0, 0
+		}
+		return byte(v), 4
+	}
+	return s[0], 2
 }
 
 // SPF RR. See RFC 4408, Section 3.1.1.
@@ -833,7 +835,7 @@ type GPOS struct {
 }
 
 func (rr *GPOS) String() string {
-	return rr.Hdr.String() + rr.Longitude + " " + rr.Latitude + " " + rr.Altitude
+	return rr.Hdr.String() + sprintTxt([]string{rr.Longitude, rr.Latitude, rr.Altitude})
 }
 
 // LOC RR. See RFC 1876.
@@ -1117,15 +1119,17 @@ type AMTRELAY struct {
 	GatewayHost string `dns:"amtrelayhost"`
 }
 
+// RFC 8777 §§4.2.2–4.2.3 and §5 (Verified Erratum 6688). The MSB is
+// the discovery flag, leaving seven bits for the relay type.
+func (rr *AMTRELAY) relayType() uint8 { return rr.GatewayType & 0x7f }
+
 func (rr *AMTRELAY) String() string {
 	var gateway string
-	switch rr.GatewayType & 0x7f {
+	switch rr.relayType() {
 	case AMTRELAYIPv4, AMTRELAYIPv6:
 		gateway = rr.GatewayAddr.String()
 	case AMTRELAYHost:
-		gateway = rr.GatewayHost
-	case AMTRELAYNone:
-		fallthrough
+		gateway = sprintName(rr.GatewayHost)
 	default:
 		gateway = "."
 	}
@@ -1136,7 +1140,7 @@ func (rr *AMTRELAY) String() string {
 
 	return rr.Hdr.String() + strconv.Itoa(int(rr.Precedence)) +
 		" " + boolS +
-		" " + strconv.Itoa(int(rr.GatewayType&0x7f)) +
+		" " + strconv.Itoa(int(rr.relayType())) +
 		" " + gateway
 }
 

@@ -351,12 +351,38 @@ func (rr *AFSDB) parse(c *zlexer, o string) *ParseError {
 	return slurpRemainder(c)
 }
 
-func (rr *X25) parse(c *zlexer, o string) *ParseError {
+// readStringField reads one quoted or unquoted field without the
+// automatic splitting used for TXT. The limit counts decoded octets.
+func readStringField(c *zlexer, limit int, errstr string) (string, *ParseError) {
 	l, _ := c.Next()
-	if l.err {
-		return &ParseError{err: "bad X25 PSDNAddress", lex: l}
+	quoted := l.value == zQuote
+	if quoted {
+		l, _ = c.Next()
+		if l.value == zQuote && !l.err {
+			return "", nil
+		}
 	}
-	rr.PSDNAddress = l.token
+	if l.err || l.value != zString {
+		return "", &ParseError{err: errstr, lex: l}
+	}
+	if pos, ok := escapedStringOffset(l.token, limit+1); !ok || pos != -1 {
+		return "", &ParseError{err: errstr, lex: l}
+	}
+	if quoted {
+		if end, _ := c.Next(); end.value != zQuote || end.err {
+			return "", &ParseError{err: errstr, lex: end}
+		}
+	}
+	return l.token, nil
+}
+
+func (rr *X25) parse(c *zlexer, o string) *ParseError {
+	// RFC 1183 §3.1.
+	var err *ParseError
+	rr.PSDNAddress, err = readStringField(c, 255, "bad X25 PSDNAddress")
+	if err != nil {
+		return err
+	}
 	return slurpRemainder(c)
 }
 
@@ -1339,9 +1365,10 @@ func (rr *AMTRELAY) parse(c *zlexer, o string) *ParseError {
 	c.Next() // zBlank
 
 	l, _ = c.Next()
-	num, err = strconv.ParseUint(l.token, 10, 8)
-	if err != nil || l.err {
-		return &ParseError{err: "bad AMTRELAY value", lex: l}
+	// RFC 8777 §4.3.1 and Erratum 6688. The type cannot set the D-bit.
+	num, err = strconv.ParseUint(l.token, 10, 7)
+	if err != nil || l.err || num > uint64(AMTRELAYHost) {
+		return &ParseError{err: "bad AMTRELAY relay type", lex: l}
 	}
 	rr.GatewayType |= uint8(num)
 	c.Next() // zBlank
@@ -1351,7 +1378,7 @@ func (rr *AMTRELAY) parse(c *zlexer, o string) *ParseError {
 		return &ParseError{err: "bad AMTRELAY gateway", lex: l}
 	}
 
-	rr.GatewayAddr, rr.GatewayHost, err = parseAddrHostUnion(l.token, o, rr.GatewayType&0x7f)
+	rr.GatewayAddr, rr.GatewayHost, err = parseAddrHostUnion(l.token, o, rr.relayType())
 	if err != nil {
 		return &ParseError{wrappedErr: fmt.Errorf("AMTRELAY %w", err), lex: l}
 	}
@@ -1433,26 +1460,26 @@ func (rr *NIMLOC) parse(c *zlexer, o string) *ParseError {
 }
 
 func (rr *GPOS) parse(c *zlexer, o string) *ParseError {
-	l, _ := c.Next()
-	_, e := strconv.ParseFloat(l.token, 64)
-	if e != nil || l.err {
-		return &ParseError{err: "bad GPOS Longitude", lex: l}
+	// RFC 1712 §§3–4. Retain numeric checks for bare coordinates and
+	// accept quoted character-strings for lossless wire round trips.
+	for i, field := range []*string{&rr.Longitude, &rr.Latitude, &rr.Altitude} {
+		if i != 0 {
+			if l, _ := c.Next(); l.value != zBlank {
+				return &ParseError{err: "bad GPOS field separator", lex: l}
+			}
+		}
+		l := c.Peek()
+		if l.value == zString {
+			if _, err := strconv.ParseFloat(l.token, 64); err != nil {
+				return &ParseError{err: "bad GPOS coordinate", lex: l}
+			}
+		}
+		s, err := readStringField(c, 255, "bad GPOS coordinate")
+		if err != nil {
+			return err
+		}
+		*field = s
 	}
-	rr.Longitude = l.token
-	c.Next() // zBlank
-	l, _ = c.Next()
-	_, e1 := strconv.ParseFloat(l.token, 64)
-	if e1 != nil || l.err {
-		return &ParseError{err: "bad GPOS Latitude", lex: l}
-	}
-	rr.Latitude = l.token
-	c.Next() // zBlank
-	l, _ = c.Next()
-	_, e2 := strconv.ParseFloat(l.token, 64)
-	if e2 != nil || l.err {
-		return &ParseError{err: "bad GPOS Altitude", lex: l}
-	}
-	rr.Altitude = l.token
 	return slurpRemainder(c)
 }
 
@@ -1672,15 +1699,13 @@ func (rr *URI) parse(c *zlexer, o string) *ParseError {
 	rr.Weight = uint16(i)
 
 	c.Next() // zBlank
-	s, e2 := endingToTxtSlice(c, "bad URI Target")
-	if e2 != nil {
-		return e2
+	// RFC 7553 §§4.4–4.5. Priority and weight occupy four octets.
+	var err *ParseError
+	rr.Target, err = readStringField(c, 65535-4, "bad URI Target")
+	if err != nil {
+		return err
 	}
-	if len(s) != 1 {
-		return &ParseError{err: "bad URI Target", lex: l}
-	}
-	rr.Target = s[0]
-	return nil
+	return slurpRemainder(c)
 }
 
 func (rr *DHCID) parse(c *zlexer, o string) *ParseError {
@@ -1838,15 +1863,13 @@ func (rr *CAA) parse(c *zlexer, o string) *ParseError {
 	rr.Tag = l.token
 
 	c.Next() // zBlank
-	s, e1 := endingToTxtSlice(c, "bad CAA Value")
-	if e1 != nil {
-		return e1
+	// RFC 8659 §4.1. The value follows the flags and counted tag.
+	var err *ParseError
+	rr.Value, err = readStringField(c, 65535-2-len(rr.Tag), "bad CAA Value")
+	if err != nil {
+		return err
 	}
-	if len(s) != 1 {
-		return &ParseError{err: "bad CAA Value", lex: l}
-	}
-	rr.Value = s[0]
-	return nil
+	return slurpRemainder(c)
 }
 
 func (rr *TKEY) parse(c *zlexer, o string) *ParseError {
@@ -1969,20 +1992,11 @@ func escapedStringOffset(s string, desiredByteOffset int) (int, bool) {
 	for i < len(s) {
 		currentByteOffset += 1
 
-		// Skip escape sequences
-		if s[i] != '\\' {
-			// Single plain byte, not an escape sequence.
-			i++
-		} else if isDDD(s[i+1:]) {
-			// Skip backslash and DDD.
-			i += 4
-		} else if len(s[i+1:]) < 1 {
-			// No character following the backslash; that's an error.
+		_, n := nextByte(s, i)
+		if n == 0 {
 			return 0, false
-		} else {
-			// Skip backslash and following byte.
-			i += 2
 		}
+		i += n
 
 		if currentByteOffset >= desiredByteOffset {
 			return i, true

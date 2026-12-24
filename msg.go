@@ -206,160 +206,105 @@ func PackDomainName(s string, msg []byte, off int, compression map[string]int, c
 	return packDomainName(s, msg, off, compressionMap{ext: compression}, compress)
 }
 
-func packDomainName(s string, msg []byte, off int, compression compressionMap, compress bool) (off1 int, err error) {
-	// XXX: A logical copy of this function exists in IsDomainName and
-	// should be kept in sync with this function.
-
-	ls := len(s)
-	if ls == 0 { // Ok, for instance when dealing with update RR without any rdata.
+func packDomainName(s string, msg []byte, off int, compression compressionMap, compress bool) (int, error) {
+	if s == "" { // Empty RDATA in an UPDATE.
 		return off, nil
 	}
-
-	// If not fully qualified, error out.
 	if !IsFqdn(s) {
 		return len(msg), ErrFqdn
 	}
-
-	// Each dot ends a segment of the name.
-	// We trade each dot byte for a length byte.
-	// Except for escaped dots (\.), which are normal dots.
-	// There is also a trailing zero.
-
-	// Compression
-	pointer := -1
-
-	// Emit sequence of counted strings, chopping at dots.
-	var (
-		begin     int
-		compBegin int
-		compOff   int
-		bs        []byte
-		wasDot    bool
-	)
-loop:
-	for i := 0; i < ls; i++ {
-		var c byte
-		if bs == nil {
-			c = s[i]
-		} else {
-			c = bs[i]
+	if s == "." {
+		if off >= len(msg) {
+			return len(msg), ErrBuf
 		}
-
-		switch c {
-		case '\\':
-			if off+1 > len(msg) {
-				return len(msg), ErrBuf
-			}
-
-			if bs == nil {
-				bs = []byte(s)
-			}
-
-			// check for \DDD
-			if isDDD(bs[i+1:]) {
-				bs[i] = dddToByte(bs[i+1:])
-				copy(bs[i+1:ls-3], bs[i+4:])
-				ls -= 3
-				compOff += 3
-			} else {
-				copy(bs[i:ls-1], bs[i+1:])
-				ls--
-				compOff++
-			}
-
-			wasDot = false
-		case '.':
-			if i == 0 && len(s) > 1 {
-				// leading dots are not legal except for the root zone
-				return len(msg), ErrRdata
-			}
-
-			if wasDot {
-				// two dots back to back is not legal
-				return len(msg), ErrRdata
-			}
-			wasDot = true
-
-			labelLen := i - begin
-			if labelLen >= 1<<6 { // top two bits of length must be clear
-				return len(msg), ErrRdata
-			}
-
-			// off can already (we're in a loop) be bigger than len(msg)
-			// this happens when a name isn't fully qualified
-			if off+1+labelLen > len(msg) {
-				return len(msg), ErrBuf
-			}
-
-			// Don't try to compress '.'
-			// We should only compress when compress is true, but we should also still pick
-			// up names that can be used for *future* compression(s).
-			if compression.valid() && !isRootLabel(s, bs, begin, ls) {
-				if p, ok := compression.find(s[compBegin:]); ok {
-					// The first hit is the longest matching dname
-					// keep the pointer offset we get back and store
-					// the offset of the current name, because that's
-					// where we need to insert the pointer later
-
-					// If compress is true, we're allowed to compress this dname
-					if compress {
-						pointer = p // Where to point to
-						break loop
-					}
-				} else if off < maxCompressionOffset {
-					// Only offsets smaller than maxCompressionOffset can be used.
-					compression.insert(s[compBegin:], off)
-				}
-			}
-
-			// The following is covered by the length check above.
-			msg[off] = byte(labelLen)
-
-			if bs == nil {
-				copy(msg[off+1:], s[begin:i])
-			} else {
-				copy(msg[off+1:], bs[begin:i])
-			}
-			off += 1 + labelLen
-
-			begin = i + 1
-			compBegin = begin + compOff
-		default:
-			wasDot = false
-		}
-	}
-
-	// Root label is special
-	if isRootLabel(s, bs, 0, ls) {
-		return off, nil
-	}
-
-	// If we did compression and we find something add the pointer here
-	if pointer != -1 {
-		// We have two bytes (14 bits) to put the pointer in
-		binary.BigEndian.PutUint16(msg[off:], uint16(pointer^0xC000))
-		return off + 2, nil
-	}
-
-	// Trailing root label
-	if off < len(msg) {
 		msg[off] = 0
 		return off + 1, nil
 	}
-
-	return off, ErrBuf
-}
-
-// isRootLabel returns whether s or bs, from off to end, is the root
-// label ".".
-//
-// If bs is nil, s will be checked, otherwise bs will be checked.
-func isRootLabel(s string, bs []byte, off, end int) bool {
-	if bs == nil {
-		return s[off:end] == "."
+	if len(s) > maxDomainNamePresentationLength {
+		return len(msg), ErrLongDomain
 	}
 
-	return end-off == 1 && bs[off] == '.'
+	// RFC 1035 §§2.3.4, 4.1.4. Count the root and every expanded
+	// label, even after a compression pointer ends the wire name.
+	var label [63]byte
+	budget := maxDomainNameWireOctets - 1
+	pointed := false
+	for len(s) != 0 {
+		n, next, err := readDomainLabel(s, &label)
+		if err != nil {
+			return len(msg), err
+		}
+		budget -= 1 + n
+		if budget < 0 {
+			return len(msg), ErrLongDomain
+		}
+		suffix := s
+		s = s[next:]
+		if pointed {
+			continue
+		}
+		if compression.valid() {
+			if p, ok := compression.find(suffix); ok {
+				if compress {
+					off, err = packUint16(uint16(p)|0xc000, msg, off)
+					if err != nil {
+						return len(msg), err
+					}
+					// Internal entries came from validated names. The remaining
+					// text is an upper bound on the expanded suffix length.
+					if compression.int != nil && len(s) <= budget {
+						return off, nil
+					}
+					pointed = true
+					continue
+				}
+			} else if off < maxCompressionOffset {
+				compression.insert(suffix, off)
+			}
+		}
+		if off+1+n > len(msg) {
+			return len(msg), ErrBuf
+		}
+		msg[off] = byte(n)
+		copy(msg[off+1:], label[:n])
+		off += 1 + n
+	}
+	if pointed {
+		return off, nil
+	}
+	if off >= len(msg) {
+		return off, ErrBuf
+	}
+	msg[off] = 0
+	return off + 1, nil
+}
+
+// readDomainLabel decodes one non-root label and advances past its
+// separator, if present. RFC 1035 §§2.3.4, 5.1 and RFC 4343 §2.1 (Erratum 2647).
+func readDomainLabel(s string, label *[63]byte) (n, next int, err error) {
+	for next < len(s) {
+		b := s[next]
+		if b == '.' {
+			if n == 0 {
+				return 0, 0, ErrRdata
+			}
+			return n, next + 1, nil
+		}
+		if n == len(label) {
+			return 0, 0, ErrRdata
+		}
+		size := 1
+		if b == '\\' {
+			b, size = nextByte(s, next)
+			if size == 0 {
+				return 0, 0, ErrRdata
+			}
+		}
+		label[n] = b
+		n++
+		next += size
+	}
+	return n, next, nil
 }
 
 // Unpack a domain name.
@@ -462,13 +407,6 @@ Loop:
 }
 
 func packTxt(txt []string, msg []byte, offset int) (int, error) {
-	if len(txt) == 0 {
-		if offset >= len(msg) {
-			return offset, ErrBuf
-		}
-		msg[offset] = 0
-		return offset, nil
-	}
 	var err error
 	for _, s := range txt {
 		offset, err = packTxtString(s, msg, offset)
@@ -480,64 +418,35 @@ func packTxt(txt []string, msg []byte, offset int) (int, error) {
 }
 
 func packTxtString(s string, msg []byte, offset int) (int, error) {
-	lenByteOffset := offset
-	if offset >= len(msg) || len(s) > 256*4+1 /* If all \DDD */ {
+	if offset >= len(msg) || len(s) > 255*4 { // At most 255 escaped octets.
 		return offset, ErrBuf
 	}
-	offset++
-	for i := 0; i < len(s); i++ {
-		if len(msg) <= offset {
-			return offset, ErrBuf
-		}
-		if s[i] == '\\' {
-			i++
-			if i == len(s) {
-				break
-			}
-			// check for \DDD
-			if isDDD(s[i:]) {
-				msg[offset] = dddToByte(s[i:])
-				i += 2
-			} else {
-				msg[offset] = s[i]
-			}
-		} else {
-			msg[offset] = s[i]
-		}
-		offset++
+	end, err := packOctetString(s, msg, offset+1)
+	if err != nil {
+		return end, err
 	}
-	l := offset - lenByteOffset - 1
-	if l > 255 {
-		return offset, &Error{err: "string exceeded 255 bytes in txt"}
+	n := end - offset - 1
+	if n > 255 {
+		return end, &Error{err: "string exceeded 255 bytes in txt"}
 	}
-	msg[lenByteOffset] = byte(l)
-	return offset, nil
+	msg[offset] = byte(n)
+	return end, nil
 }
 
+// URI and CAA use the remainder of RDATA without a character-string
+// length octet (RFC 7553 §§4.4–4.5, RFC 8659 §4.1).
 func packOctetString(s string, msg []byte, offset int) (int, error) {
-	if offset >= len(msg) || len(s) > 256*4+1 {
-		return offset, ErrBuf
-	}
-	for i := 0; i < len(s); i++ {
-		if len(msg) <= offset {
+	for i := 0; i < len(s); {
+		b, n := nextByte(s, i)
+		if n == 0 {
+			return offset, ErrRdata
+		}
+		if offset >= len(msg) {
 			return offset, ErrBuf
 		}
-		if s[i] == '\\' {
-			i++
-			if i == len(s) {
-				break
-			}
-			// check for \DDD
-			if isDDD(s[i:]) {
-				msg[offset] = dddToByte(s[i:])
-				i += 2
-			} else {
-				msg[offset] = s[i]
-			}
-		} else {
-			msg[offset] = s[i]
-		}
+		msg[offset] = b
 		offset++
+		i += n
 	}
 	return offset, nil
 }
@@ -557,13 +466,8 @@ func unpackTxt(msg []byte, off0 int) (ss []string, off int, err error) {
 // Helpers for dealing with escaped bytes
 func isDigit(b byte) bool { return b >= '0' && b <= '9' }
 
-func isDDD[T ~[]byte | ~string](s T) bool {
+func isDDD(s string) bool {
 	return len(s) >= 3 && isDigit(s[0]) && isDigit(s[1]) && isDigit(s[2])
-}
-
-func dddToByte[T ~[]byte | ~string](s T) byte {
-	_ = s[2] // bounds check hint to compiler; see golang.org/issue/14808
-	return byte((s[0]-'0')*100 + (s[1]-'0')*10 + (s[2] - '0'))
 }
 
 // Helper function for packing and unpacking
@@ -813,6 +717,10 @@ func (h *MsgHdr) String() string {
 
 // Pack packs a Msg: it is converted to wire format.
 // If the dns.Compress is true the message will be in compressed wire format.
+//
+// Pack stores the extended RCODE in the message's OPT record. Copy, String and
+// the OPT accessors may run on the same message at the same time. Code that
+// reads the TTL directly from the OPT header may not.
 func (dns *Msg) Pack() (msg []byte, err error) {
 	return dns.PackBuffer(nil)
 }
@@ -831,15 +739,16 @@ func (dns *Msg) PackBuffer(buf []byte) (msg []byte, err error) {
 
 // packBufferWithCompressionMap packs a Msg, using the given buffer buf.
 func (dns *Msg) packBufferWithCompressionMap(buf []byte, compression compressionMap, compress bool) (msg []byte, err error) {
+	// RFC 1035 §4.1.1. The next bit above the four-bit opcode is QR.
+	if dns.Opcode < 0 || dns.Opcode > 0xf {
+		return nil, &Error{err: "bad opcode"}
+	}
 	if dns.Rcode < 0 || dns.Rcode > 0xFFF {
 		return nil, ErrRcode
 	}
 
-	// Set extended rcode unconditionally if we have an opt, this will allow
-	// resetting the extended rcode bits if they need to.
-	if opt := dns.IsEdns0(); opt != nil {
-		opt.SetExtendedRcode(uint16(dns.Rcode))
-	} else if dns.Rcode > 0xF {
+	opt := dns.IsEdns0()
+	if opt == nil && dns.Rcode > 0xF {
 		// If Rcode is an extended one and opt is nil, error out.
 		return nil, ErrExtendedRcode
 	}
@@ -911,6 +820,15 @@ func (dns *Msg) packBufferWithCompressionMap(buf []byte, compression compression
 		}
 	}
 	for _, r := range dns.Extra {
+		if r == opt {
+			// A whole-header copy would race with the atomic TTL update.
+			// Keep the options shared and encode a local header.
+			r = &OPT{
+				Hdr: RR_Header{Name: opt.Hdr.Name, Rrtype: TypeOPT, Class: opt.Hdr.Class,
+					Ttl: opt.setExtendedRcode(uint16(dns.Rcode))},
+				Option: opt.Option,
+			}
+		}
 		_, off, err = packRR(r, msg, off, compression, compress)
 		if err != nil {
 			return nil, err
@@ -1106,44 +1024,37 @@ func domainNameLen(s string, off int, compression map[string]struct{}, compress 
 		return 1
 	}
 
-	escaped := strings.Contains(s, "\\")
-
 	if compression != nil && (compress || off < maxCompressionOffset) {
 		// compressionLenSearch will insert the entry into the compression
 		// map if it doesn't contain it.
 		if l, ok := compressionLenSearch(compression, s, off); ok && compress {
-			if escaped {
-				return escapedNameLen(s[:l]) + 2
-			}
-
-			return l + 2
+			return escapedStringLen(s[:l]) + 2
 		}
 	}
-
-	if escaped {
-		return escapedNameLen(s) + 1
-	}
-
-	return len(s) + 1
+	return escapedStringLen(s) + 1
 }
 
-func escapedNameLen(s string) int {
-	nameLen := len(s)
-	for i := 0; i < len(s); i++ {
+// escapedStringLen counts decoded octets. Invalid escapes are rejected
+// by the packer, since length estimates cannot return an error.
+func escapedStringLen(s string) int {
+	first := strings.IndexByte(s, '\\')
+	if first < 0 {
+		return len(s)
+	}
+	size := len(s)
+	for i := first; i < len(s); i++ {
 		if s[i] != '\\' {
 			continue
 		}
 
-		if isDDD(s[i+1:]) {
-			nameLen -= 3
-			i += 3
-		} else {
-			nameLen--
-			i++
+		_, n := nextByte(s, i)
+		if n == 0 {
+			return size
 		}
+		size -= n - 1
+		i += n - 1
 	}
-
-	return nameLen
+	return size
 }
 
 func compressionLenSearch(c map[string]struct{}, s string, msgOff int) (int, bool) {

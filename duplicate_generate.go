@@ -46,7 +46,9 @@ func getTypeStruct(t types.Type, scope *types.Scope) (*types.Struct, bool) {
 
 // loadModule retrieves package description for a given module.
 func loadModule(name string) (*types.Package, error) {
-	conf := packages.Config{Mode: packages.NeedTypes | packages.NeedTypesInfo}
+	// Load dependencies from source so the compiler's export data version
+	// cannot leave imported field types such as net.IP unresolved.
+	conf := packages.Config{Mode: packages.LoadAllSyntax}
 	pkgs, err := packages.Load(&conf, name)
 	if err != nil {
 		return nil, err
@@ -147,8 +149,12 @@ func main() {
 			case `dns:"cdomain-name"`, `dns:"domain-name"`:
 				o2("if !isDuplicateName(r1.%s, r2.%s) {\nreturn false\n}")
 			case `dns:"ipsechost"`, `dns:"amtrelayhost"`:
-				o2(`switch r1.GatewayType {
-				case IPSECGatewayIPv4, IPSECGatewayIPv6:
+				if st.Tag(i) == `dns:"amtrelayhost"` {
+					fmt.Fprintln(b, "switch r1.relayType() {")
+				} else {
+					fmt.Fprintln(b, "switch r1.GatewayType {")
+				}
+				o2(`case IPSECGatewayIPv4, IPSECGatewayIPv6:
 					if !r1.GatewayAddr.Equal(r2.GatewayAddr) {
 						return false
 					}

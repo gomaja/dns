@@ -24,21 +24,18 @@ func unpackDataA(msg []byte, off int) (net.IP, int, error) {
 }
 
 func packDataA(a net.IP, msg []byte, off int) (int, error) {
-	switch len(a) {
-	case net.IPv4len, net.IPv6len:
-		// It must be a slice of 4, even if it is 16, we encode only the first 4
-		if off+net.IPv4len > len(msg) {
-			return len(msg), &Error{err: "overflow packing a"}
-		}
-
-		copy(msg[off:], a.To4())
-		off += net.IPv4len
-	case 0:
-		// Allowed, for dynamic updates.
-	default:
+	if len(a) == 0 { // Allowed for dynamic updates.
+		return off, nil
+	}
+	// RFC 1035 §3.4.1 requires a 32-bit Internet address.
+	ip := a.To4()
+	if ip == nil {
+		return len(msg), ErrRdata
+	}
+	if off+net.IPv4len > len(msg) {
 		return len(msg), &Error{err: "overflow packing a"}
 	}
-	return off, nil
+	return off + copy(msg[off:], ip), nil
 }
 
 func unpackDataAAAA(msg []byte, off int) (net.IP, int, error) {
@@ -266,32 +263,37 @@ func unpackString(msg []byte, off int) (string, int, error) {
 	if off+l > len(msg) {
 		return "", off, &Error{err: "overflow unpacking txt"}
 	}
+	return escapeString(msg[off : off+l]), off + l, nil
+}
+
+// Keep decoded strings in the same escaped form the zone parser uses.
+func escapeString(data []byte) string {
 	var s strings.Builder
 	consumed := 0
-	for i, b := range msg[off : off+l] {
+	for i, b := range data {
 		switch {
 		case b == '"' || b == '\\':
 			if consumed == 0 {
-				s.Grow(l * 2)
+				s.Grow(len(data) * 2)
 			}
-			s.Write(msg[off+consumed : off+i])
+			s.Write(data[consumed:i])
 			s.WriteByte('\\')
 			s.WriteByte(b)
 			consumed = i + 1
 		case b < ' ' || b > '~': // unprintable
 			if consumed == 0 {
-				s.Grow(l * 2)
+				s.Grow(len(data) * 2)
 			}
-			s.Write(msg[off+consumed : off+i])
+			s.Write(data[consumed:i])
 			s.WriteString(escapeByte(b))
 			consumed = i + 1
 		}
 	}
 	if consumed == 0 { // no escaping needed
-		return string(msg[off : off+l]), off + l, nil
+		return string(data)
 	}
-	s.Write(msg[off+consumed : off+l])
-	return s.String(), off + l, nil
+	s.Write(data[consumed:])
+	return s.String()
 }
 
 func packString(s string, msg []byte, off int) (int, error) {
@@ -447,8 +449,7 @@ func packDataOpt(options []EDNS0, msg []byte, off int) (int, error) {
 }
 
 func unpackStringOctet(msg []byte, off int) (string, int, error) {
-	s := string(msg[off:])
-	return s, len(msg), nil
+	return escapeString(msg[off:]), len(msg), nil
 }
 
 func packStringOctet(s string, msg []byte, off int) (int, error) {
@@ -781,23 +782,58 @@ func unpackDataAplPrefix(msg []byte, off int) (APLPrefix, int, error) {
 		return APLPrefix{}, len(msg), &Error{err: "overflow unpacking APL address"}
 	}
 
-	// Address MUST NOT contain trailing zero bytes per RFC3123 Sections 4.1 and 4.2.
+	mask := net.CIDRMask(int(prefix), 8*len(ip))
 	off += copy(ip, msg[off:off+afdlen])
 	if afdlen > 0 {
+		// RFC 3123 §§4.1–4.2. Padding bits must be zero. In particular,
+		// a /0 prefix cannot have any address octets to discard on repack.
 		last := ip[afdlen-1]
-		if last == 0 {
+		if last == 0 || last&^mask[afdlen-1] != 0 {
 			return APLPrefix{}, len(msg), &Error{err: "extra APL address bits"}
 		}
 	}
 	ipnet := net.IPNet{
 		IP:   ip,
-		Mask: net.CIDRMask(int(prefix), 8*len(ip)),
+		Mask: mask,
 	}
 
 	return APLPrefix{
 		Negation: (nlen & 0x80) != 0,
 		Network:  ipnet,
 	}, off, nil
+}
+
+// RFC 8777 §§4.2.3–4.2.4. Type zero alone omits the relay. The
+// address types use the IPSECKEY encoding, without the discovery flag.
+func packAMTRelay(addr net.IP, host string, msg []byte, off int, typ uint8, compression compressionMap) (int, error) {
+	switch typ {
+	case AMTRELAYNone:
+		return off, nil
+	case AMTRELAYIPv4, AMTRELAYIPv6:
+		if len(addr) == 0 {
+			return len(msg), ErrRdata
+		}
+	case AMTRELAYHost:
+		if host == "" {
+			return len(msg), ErrRdata
+		}
+	default:
+		return len(msg), ErrRdata
+	}
+	return packIPSECGateway(addr, host, msg, off, typ, compression, false)
+}
+
+func unpackAMTRelay(msg []byte, off int, typ uint8) (net.IP, string, int, error) {
+	switch typ {
+	case AMTRELAYNone, AMTRELAYIPv4, AMTRELAYIPv6:
+		return unpackIPSECGateway(msg, off, typ)
+	case AMTRELAYHost:
+		// RFC 8777 §4.2.3 forbids compression of a relay name.
+		host, end, err := unpackDomainName(msg, off, false)
+		return nil, host, end, err
+	default:
+		return nil, "", len(msg), ErrRdata
+	}
 }
 
 func unpackIPSECGateway(msg []byte, off int, gatewayType uint8) (net.IP, string, int, error) {

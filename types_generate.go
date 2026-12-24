@@ -88,7 +88,9 @@ func getTypeStruct(t types.Type, scope *types.Scope) (*types.Struct, bool) {
 
 // loadModule retrieves package description for a given module.
 func loadModule(name string) (*types.Package, error) {
-	conf := packages.Config{Mode: packages.NeedTypes | packages.NeedTypesInfo}
+	// Load dependencies from source so the compiler's export data version
+	// cannot leave imported field types such as net.IP unresolved.
+	conf := packages.Config{Mode: packages.LoadAllSyntax}
 	pkgs, err := packages.Load(&conf, name)
 	if err != nil {
 		return nil, err
@@ -170,6 +172,9 @@ func main() {
 		}
 		fmt.Fprintf(b, "func (rr *%s) len(off int, compression map[string]struct{}) int {\n", name)
 		fmt.Fprintf(b, "l := rr.Hdr.len(off, compression)\n")
+		if name == "TXT" {
+			fmt.Fprintln(b, "if len(rr.Txt) == 0 { return l+1 }")
+		}
 		for i := 1; i < st.NumFields(); i++ {
 			o := func(s string) { fmt.Fprintf(b, s, st.Field(i).Name()) }
 
@@ -201,7 +206,7 @@ func main() {
 			case st.Tag(i) == `dns:"domain-name"`:
 				o("l += domainNameLen(rr.%s, off+l, compression, false)\n")
 			case st.Tag(i) == `dns:"octet"`:
-				o("l += len(rr.%s)\n")
+				o("l += escapedStringLen(rr.%s)\n")
 			case strings.HasPrefix(st.Tag(i), `dns:"size-base64`):
 				fallthrough
 			case st.Tag(i) == `dns:"base64"`:
@@ -231,13 +236,13 @@ func main() {
 				}
 				`)
 			case st.Tag(i) == `dns:"amtrelayhost"`:
-				o(`switch rr.GatewayType {
+				o(`switch rr.relayType() {
 				case AMTRELAYIPv4:
 					l += net.IPv4len
 				case AMTRELAYIPv6:
 					l += net.IPv6len
 				case AMTRELAYHost:
-					l += len(rr.%s) + 1
+					l += domainNameLen(rr.%s, off+l, compression, false)
 				}
 				`)
 			case st.Tag(i) == `dns:"amtrelaytype"`:
@@ -253,7 +258,11 @@ func main() {
 				case types.Uint64:
 					o("l += 8 // %s\n")
 				case types.String:
-					o("l += len(rr.%s) + 1\n")
+					if name == "GPOS" || name == "X25" {
+						o("l += escapedStringLen(rr.%s) + 1\n")
+					} else {
+						o("l += len(rr.%s) + 1\n")
+					}
 				default:
 					log.Fatalln(name, st.Field(i).Name())
 				}
@@ -277,7 +286,12 @@ func main() {
 			fields = append(fields, "*rr."+parent+".copy().(*"+parent+")")
 			goto WriteCopy
 		}
-		fields = append(fields, "rr.Hdr")
+		if name == "OPT" {
+			// Pack may be updating the TTL, see (*OPT).setExtendedRcode.
+			fields = append(fields, "rr.header()")
+		} else {
+			fields = append(fields, "rr.Hdr")
+		}
 		for i := 1; i < st.NumFields(); i++ {
 			f := st.Field(i).Name()
 			if sl, ok := st.Field(i).Type().(*types.Slice); ok {
