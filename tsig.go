@@ -92,8 +92,8 @@ func (ts tsigSecretProvider) Verify(msg []byte, t *TSIG) error {
 	return tsigHMACProvider(key).Verify(msg, t)
 }
 
-// TSIG is the RR the holds the transaction signature of a message.
-// See RFC 2845 and RFC 4635.
+// TSIG is the RR that holds the transaction signature of a message.
+// See RFC 8945 §4.2.
 type TSIG struct {
 	Hdr        RR_Header
 	Algorithm  string `dns:"domain-name"`
@@ -129,7 +129,7 @@ func (*TSIG) parse(c *zlexer, origin string) *ParseError {
 }
 
 // The following values must be put in wireformat, so that the MAC can be calculated.
-// RFC 2845, section 3.4.2. TSIG Variables.
+// RFC 8945 §4.3.3. TSIG Variables.
 type tsigWireFmt struct {
 	// From RR_Header
 	Name  string `dns:"domain-name"`
@@ -252,8 +252,7 @@ func tsigVerifyWithPrefix(unsignedPrefix, msg []byte, provider TsigProvider, req
 
 	// Fudge factor works both ways. A message can arrive before it was signed because
 	// of clock skew.
-	// We check this after verifying the signature, following draft-ietf-dnsop-rfc2845bis
-	// instead of RFC2845, in order to prevent a security vulnerability as reported in CVE-2017-3142/3143.
+	// RFC 8945 §§5.2.2–5.2.3 require checking the MAC before the time.
 	ti := now - tsig.TimeSigned
 	if now < tsig.TimeSigned {
 		ti = tsig.TimeSigned - now
@@ -334,63 +333,51 @@ func tsigBufferWithPrefix(unsignedPrefix, msgbuf []byte, rr *TSIG, requestMAC st
 	return buf, nil
 }
 
+var errTsigPosition = &Error{err: "TSIG must be unique and last in Additional"}
+
 // Strip the TSIG from the raw message.
 func stripTsig(msg []byte) ([]byte, *TSIG, error) {
-	// Copied from msg.go's Unpack() Header, but modified.
-	var (
-		dh  Header
-		err error
-	)
-	off, tsigoff := 0, 0
-
-	if dh, off, err = unpackMsgHdr(msg, off); err != nil {
+	dh, off, err := unpackMsgHdr(msg, 0)
+	if err != nil {
 		return nil, nil, err
 	}
-	if dh.Arcount == 0 {
-		return nil, nil, ErrNoSig
-	}
 
-	// Rcode, see msg.go Unpack()
-	if int(dh.Bits&0xF) == RcodeNotAuth {
-		return nil, nil, ErrAuth
-	}
-
-	for i := 0; i < int(dh.Qdcount); i++ {
-		_, off, err = unpackQuestion(msg, off)
+	for range dh.Qdcount {
+		_, off, err = unpackQuestion(msg, off, true)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
 
-	_, off, err = unpackRRslice(int(dh.Ancount), msg, off)
-	if err != nil {
-		return nil, nil, err
-	}
-	_, off, err = unpackRRslice(int(dh.Nscount), msg, off)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	rr := new(TSIG)
-	var extra RR
-	for i := 0; i < int(dh.Arcount); i++ {
-		tsigoff = off
-		extra, off, err = UnpackRR(msg, off)
+	// RFC 8945 §5.2 (Erratum 7983). Check all three sections before
+	// modifying ARCOUNT so the verified key is the one returned by IsTsig.
+	var tsig *TSIG
+	count := int(dh.Ancount) + int(dh.Nscount) + int(dh.Arcount)
+	for i := range count {
+		if off == len(msg) {
+			return nil, nil, ErrShortRead
+		}
+		rr, next, err := UnpackRR(msg, off)
 		if err != nil {
 			return nil, nil, err
 		}
-		if extra.Header().Rrtype == TypeTSIG {
-			rr = extra.(*TSIG)
-			// Adjust Arcount.
-			arcount := binary.BigEndian.Uint16(msg[10:])
-			binary.BigEndian.PutUint16(msg[10:], arcount-1)
+		if t, ok := rr.(*TSIG); ok {
+			if dh.Arcount == 0 || i != count-1 {
+				return nil, nil, errTsigPosition
+			}
+			tsig = t
 			break
 		}
+		off = next
 	}
-	if rr == nil {
+	if dh.Arcount != 0 && int(dh.Bits&0xF) == RcodeNotAuth {
+		return nil, nil, ErrAuth
+	}
+	if tsig == nil {
 		return nil, nil, ErrNoSig
 	}
-	return msg[:tsigoff], rr, nil
+	binary.BigEndian.PutUint16(msg[10:], dh.Arcount-1)
+	return msg[:off], tsig, nil
 }
 
 // Translate the TSIG time signed into a date. There is no

@@ -165,10 +165,9 @@ Basic use pattern when querying with a TSIG name "axfr." (note that these key na
 must be fully qualified - as they are domain names) and the base64 secret
 "so6ZGir4GPAqINNh9U5c3A==":
 
-If an incoming message contains a TSIG record it MUST be the last record in
-the additional section (RFC2845 3.2).  This means that you should make the
-call to SetTsig last, right before executing the query.  If you make any
-changes to the RRset after calling SetTsig() the signature will be incorrect.
+A message may contain only one TSIG record, and it must be the last record
+in the additional section (RFC 8945 §5.2). Call SetTsig last, just before
+executing the query.
 
 	c := new(dns.Client)
 	c.TsigSecret = map[string]string{"axfr.": "so6ZGir4GPAqINNh9U5c3A=="}
@@ -218,7 +217,9 @@ client must be configured with an implementation of the TsigProvider interface:
 	...
 	// TSIG RR is calculated by calling your Generate method
 
-Basic use pattern validating and replying to a message that has TSIG set.
+For a request with a TSIG, w.TsigStatus() returns nil only if verification
+succeeded. If neither TsigProvider nor TsigSecret is configured, it returns
+ErrSecret. Unsigned requests also have a nil status, so check r.IsTsig() first.
 
 	server := &dns.Server{Addr: ":53", Net: "udp"}
 	server.TsigSecret = map[string]string{"axfr.": "so6ZGir4GPAqINNh9U5c3A=="}
@@ -228,13 +229,12 @@ Basic use pattern validating and replying to a message that has TSIG set.
 	func handleRequest(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
-		if r.IsTsig() != nil {
-			if w.TsigStatus() == nil {
-				// *Msg r has an TSIG record and it was validated
-				m.SetTsig("axfr.", dns.HmacSHA256, 300, time.Now().Unix())
-			} else {
-				// *Msg r has an TSIG records and it was not validated
+		if t := r.IsTsig(); t != nil {
+			if w.TsigStatus() != nil {
+				// Handle the verification error before processing the request.
+				return
 			}
+			m.SetTsig(t.Hdr.Name, t.Algorithm, 300, time.Now().Unix())
 		}
 		w.WriteMsg(m)
 	}
@@ -250,9 +250,8 @@ information.
 
 # EDNS0
 
-EDNS0 is an extension mechanism for the DNS defined in RFC 2671 and updated by
-RFC 6891. It defines a new RR type, the OPT RR, which is then completely
-abused.
+EDNS0 (RFC 6891) uses the OPT record in the additional section to carry
+extension options and advertise the UDP payload size.
 
 Basic use pattern for creating an (empty) OPT RR:
 
