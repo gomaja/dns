@@ -302,9 +302,8 @@ func (e *EDNS0_NSID) copy() EDNS0           { return &EDNS0_NSID{e.Code, e.Nsid}
 //	// e.Address = net.ParseIP("2001:7b8:32a::2")	// for IPV6
 //	o.Option = append(o.Option, e)
 //
-// This code will parse all the available bits when unpacking (up to optlen).
-// When packing it will apply SourceNetmask. If you need more advanced logic,
-// patches welcome and good luck.
+// Packing masks Address to SourceNetmask. Unpacking requires exactly the
+// indicated prefix with zero padding to the next octet (RFC 7871 §6).
 type EDNS0_SUBNET struct {
 	Code          uint16 // always EDNS0SUBNET
 	Family        uint16 // 1 for IP, 2 for IP6
@@ -316,55 +315,44 @@ type EDNS0_SUBNET struct {
 // Option implements the EDNS0 interface.
 func (e *EDNS0_SUBNET) Option() uint16 { return EDNS0SUBNET }
 
-func (e *EDNS0_SUBNET) pack() ([]byte, error) {
+// addressLengths returns the full address size and the wire prefix size in octets.
+func (e *EDNS0_SUBNET) addressLengths() (size, prefix int, err error) {
 	switch e.Family {
-	case 0:
-		// "dig" sets AddressFamily to 0 if SourceNetmask is also 0
-		// We might don't need to complain either
-		if e.SourceNetmask != 0 {
-			return nil, errors.New("bad address family")
-		}
-		b := make([]byte, 4)
-		b[3] = e.SourceScope
-		return b, nil
 	case 1:
-		if e.SourceNetmask > net.IPv4len*8 {
-			return nil, errors.New("bad netmask")
-		}
-		ip4 := e.Address.To4()
-		if len(ip4) != net.IPv4len {
-			return nil, errors.New("bad address")
-		}
-		needLength := (e.SourceNetmask + 8 - 1) / 8 // division rounding up
-		b := make([]byte, 4+needLength)
-		binary.BigEndian.PutUint16(b[0:], e.Family)
-		b[2] = e.SourceNetmask
-		b[3] = e.SourceScope
-		if needLength > 0 {
-			ip := ip4.Mask(net.CIDRMask(int(e.SourceNetmask), net.IPv4len*8))
-			copy(b[4:], ip[:needLength])
-		}
-		return b, nil
+		size = net.IPv4len
 	case 2:
-		if e.SourceNetmask > net.IPv6len*8 {
-			return nil, errors.New("bad netmask")
-		}
-		if len(e.Address) != net.IPv6len {
-			return nil, errors.New("bad address")
-		}
-		needLength := (e.SourceNetmask + 8 - 1) / 8 // division rounding up
-		b := make([]byte, 4+needLength)
-		binary.BigEndian.PutUint16(b[0:], e.Family)
-		b[2] = e.SourceNetmask
-		b[3] = e.SourceScope
-		if needLength > 0 {
-			ip := e.Address.Mask(net.CIDRMask(int(e.SourceNetmask), net.IPv6len*8))
-			copy(b[4:], ip[:needLength])
-		}
-		return b, nil
+		size = net.IPv6len
 	default:
-		return nil, errors.New("bad address family")
+		// RFC 7871 §7.2.1: unknown address families are rejected with FORMERR.
+		return 0, 0, errors.New("bad address family")
 	}
+	if int(e.SourceNetmask) > size*8 || int(e.SourceScope) > size*8 {
+		return 0, 0, errors.New("bad netmask")
+	}
+	return size, (int(e.SourceNetmask) + 7) / 8, nil
+}
+
+func (e *EDNS0_SUBNET) pack() ([]byte, error) {
+	size, prefix, err := e.addressLengths()
+	if err != nil {
+		return nil, err
+	}
+	ip := e.Address
+	if size == net.IPv4len {
+		ip = ip.To4()
+	}
+	if len(ip) != size {
+		return nil, errors.New("bad address")
+	}
+	b := make([]byte, 4+prefix)
+	binary.BigEndian.PutUint16(b, e.Family)
+	b[2] = e.SourceNetmask
+	b[3] = e.SourceScope
+	copy(b[4:], ip)
+	if bits := e.SourceNetmask % 8; bits != 0 {
+		b[len(b)-1] &= 0xff << (8 - bits)
+	}
+	return b, nil
 }
 
 func (e *EDNS0_SUBNET) unpack(b []byte) error {
@@ -374,31 +362,19 @@ func (e *EDNS0_SUBNET) unpack(b []byte) error {
 	e.Family = binary.BigEndian.Uint16(b)
 	e.SourceNetmask = b[2]
 	e.SourceScope = b[3]
-	switch e.Family {
-	case 0:
-		// "dig" sets AddressFamily to 0 if SourceNetmask is also 0
-		// It's okay to accept such a packet
-		if e.SourceNetmask != 0 {
-			return errors.New("bad address family")
-		}
-		e.Address = net.IPv4(0, 0, 0, 0)
-	case 1:
-		if e.SourceNetmask > net.IPv4len*8 || e.SourceScope > net.IPv4len*8 {
-			return errors.New("bad netmask")
-		}
-		addr := make(net.IP, net.IPv4len)
-		copy(addr, b[4:])
-		e.Address = addr.To16()
-	case 2:
-		if e.SourceNetmask > net.IPv6len*8 || e.SourceScope > net.IPv6len*8 {
-			return errors.New("bad netmask")
-		}
-		addr := make(net.IP, net.IPv6len)
-		copy(addr, b[4:])
-		e.Address = addr
-	default:
-		return errors.New("bad address family")
+	size, prefix, err := e.addressLengths()
+	if err != nil {
+		return err
 	}
+	if len(b) != 4+prefix {
+		return ErrBuf
+	}
+	if bits := e.SourceNetmask % 8; bits != 0 && b[len(b)-1]&(0xff>>bits) != 0 {
+		return errors.New("non-zero subnet padding")
+	}
+	addr := make(net.IP, size)
+	copy(addr, b[4:])
+	e.Address = addr.To16()
 	return nil
 }
 
@@ -420,7 +396,7 @@ func (e *EDNS0_SUBNET) copy() EDNS0 {
 		e.Family,
 		e.SourceNetmask,
 		e.SourceScope,
-		e.Address,
+		cloneSlice(e.Address),
 	}
 }
 
@@ -431,20 +407,29 @@ func (e *EDNS0_SUBNET) copy() EDNS0 {
 //	o.Hdr.Rrtype = dns.TypeOPT
 //	e := new(dns.EDNS0_COOKIE)
 //	e.Code = dns.EDNS0COOKIE
-//	e.Cookie = "24a5ac.."
+//	e.Cookie = "24a5ac39f1b3d607"
 //	o.Option = append(o.Option, e)
 //
-// The Cookie field consists out of a client cookie (RFC 7873 Section 4), that is
-// always 8 bytes. It may then optionally be followed by the server cookie. The server
-// cookie is of variable length, 8 to a maximum of 32 bytes. In other words:
-//
-//	cCookie := o.Cookie[:16]
-//	sCookie := o.Cookie[16:]
-//
-// There is no guarantee that the Cookie string has a specific length.
+// Cookie holds an 8-byte client cookie and an optional 8- to 32-byte
+// server cookie, both hex encoded (RFC 7873 §4). Unpacking preserves even
+// malformed cookies so servers can ignore the option when disabled (§5.2).
+// When [EDNS0_COOKIE.Valid] returns true, e.Cookie[:16] holds the client
+// cookie and e.Cookie[16:] holds the server cookie, if present.
 type EDNS0_COOKIE struct {
 	Code   uint16 // always EDNS0COOKIE
 	Cookie string // hex encoded cookie data
+}
+
+// Valid reports whether Cookie is hex encoded and has a valid wire length
+// (RFC 7873 §5.2.2). It does not authenticate the cookie.
+func (e *EDNS0_COOKIE) Valid() bool {
+	n := hex.DecodedLen(len(e.Cookie))
+	if n != 8 && (n < 16 || n > 40) {
+		return false
+	}
+	var buf [40]byte
+	_, err := hex.Decode(buf[:], []byte(e.Cookie))
+	return err == nil
 }
 
 func (e *EDNS0_COOKIE) pack() ([]byte, error) {
@@ -651,12 +636,13 @@ func (e *EDNS0_EXPIRE) pack() ([]byte, error) {
 }
 
 func (e *EDNS0_EXPIRE) unpack(b []byte) error {
+	// RFC 7314 §§2–3: empty in a query, four octets in a response.
 	if len(b) == 0 {
-		// zero-length EXPIRE query, see RFC 7314 Section 2
+		e.Expire = 0
 		e.Empty = true
 		return nil
 	}
-	if len(b) < 4 {
+	if len(b) != 4 {
 		return ErrBuf
 	}
 	e.Expire = binary.BigEndian.Uint32(b)
@@ -710,17 +696,16 @@ func (e *EDNS0_LOCAL) unpack(b []byte) error {
 }
 
 // EDNS0_TCP_KEEPALIVE is an EDNS0 option that instructs the server to keep
-// the TCP connection alive. See RFC 7828.
+// the TCP connection alive. See RFC 7828 §3.1.
 type EDNS0_TCP_KEEPALIVE struct {
 	Code uint16 // always EDNSTCPKEEPALIVE
 
 	// Timeout is an idle timeout value for the TCP connection, specified in
-	// units of 100 milliseconds, encoded in network byte order. If set to 0,
-	// pack will return a nil slice.
+	// units of 100 milliseconds. A nonzero timeout is always sent.
 	Timeout uint16
 
-	// Length is the option's length.
-	// Deprecated: this field is deprecated and is always equal to 0.
+	// Length is the received option length. When Timeout is zero, set
+	// Length to 2 to send an explicit zero, or leave it at 0 to omit it.
 	Length uint16
 }
 
@@ -728,7 +713,7 @@ type EDNS0_TCP_KEEPALIVE struct {
 func (e *EDNS0_TCP_KEEPALIVE) Option() uint16 { return EDNS0TCPKEEPALIVE }
 
 func (e *EDNS0_TCP_KEEPALIVE) pack() ([]byte, error) {
-	if e.Timeout > 0 {
+	if e.Timeout != 0 || e.Length == 2 {
 		b := make([]byte, 2)
 		binary.BigEndian.PutUint16(b, e.Timeout)
 		return b, nil
@@ -739,20 +724,22 @@ func (e *EDNS0_TCP_KEEPALIVE) pack() ([]byte, error) {
 func (e *EDNS0_TCP_KEEPALIVE) unpack(b []byte) error {
 	switch len(b) {
 	case 0:
+		e.Timeout = 0
 	case 2:
 		e.Timeout = binary.BigEndian.Uint16(b)
 	default:
 		return fmt.Errorf("length mismatch, want 0/2 but got %d", len(b))
 	}
+	e.Length = uint16(len(b))
 	return nil
 }
 
 func (e *EDNS0_TCP_KEEPALIVE) String() string {
 	s := "use tcp keep-alive"
-	if e.Timeout == 0 {
+	if e.Timeout == 0 && e.Length != 2 {
 		s += ", timeout omitted"
 	} else {
-		s += fmt.Sprintf(", timeout %dms", e.Timeout*100)
+		s += fmt.Sprintf(", timeout %dms", int(e.Timeout)*100)
 	}
 	return s
 }
@@ -864,7 +851,9 @@ func (e *EDNS0_EDE) String() string {
 	if s, ok := ExtendedErrorCodeToString[e.InfoCode]; ok {
 		info += fmt.Sprintf(" (%s)", s)
 	}
-	return fmt.Sprintf("%s: (%s)", info, e.ExtraText)
+	// RFC 8914 §§2, 6: EXTRA-TEXT is untrusted diagnostic text.
+	quoted := strconv.Quote(e.ExtraText)
+	return fmt.Sprintf("%s: (%s)", info, quoted[1:len(quoted)-1])
 }
 
 func (e *EDNS0_EDE) pack() ([]byte, error) {

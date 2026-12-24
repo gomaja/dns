@@ -33,6 +33,7 @@ func (u *Msg) Used(rr []RR) {
 		u.Answer = make([]RR, 0, len(rr))
 	}
 	for _, r := range rr {
+		r = copyUpdateRR(r)
 		hdr := r.Header()
 		hdr.Class = u.Question[0].Qclass
 		hdr.Ttl = 0
@@ -76,6 +77,7 @@ func (u *Msg) Insert(rr []RR) {
 		u.Ns = make([]RR, 0, len(rr))
 	}
 	for _, r := range rr {
+		r = copyUpdateRR(r)
 		r.Header().Class = u.Question[0].Qclass
 		u.Ns = append(u.Ns, r)
 	}
@@ -111,9 +113,21 @@ func (u *Msg) Remove(rr []RR) {
 		u.Ns = make([]RR, 0, len(rr))
 	}
 	for _, r := range rr {
+		r = copyUpdateRR(r)
 		h := r.Header()
 		h.Class = ClassNONE
 		h.Ttl = 0
 		u.Ns = append(u.Ns, r)
 	}
+}
+
+// copyUpdateRR returns a copy of r whose header can be changed without
+// changing the caller's record.
+func copyUpdateRR(r RR) RR {
+	if p, ok := r.(*PrivateRR); ok {
+		// Copy needs the generator, which only PrivateHandle can set.
+		c := *p
+		return &c
+	}
+	return Copy(r)
 }

@@ -2,8 +2,79 @@ package dns
 
 import (
 	"bytes"
+	"reflect"
 	"testing"
 )
+
+func TestUpdatePreservesRecords(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		apply  func(*Msg, []RR)
+		prereq bool
+		class  uint16
+		ttl    uint32
+		rrtype uint16
+	}{
+		{"NameUsed", (*Msg).NameUsed, true, ClassANY, 0, TypeANY},
+		{"NameNotUsed", (*Msg).NameNotUsed, true, ClassNONE, 0, TypeANY},
+		{"Used", (*Msg).Used, true, ClassINET, 0, TypeTXT},
+		{"RRsetUsed", (*Msg).RRsetUsed, true, ClassANY, 0, TypeTXT},
+		{"RRsetNotUsed", (*Msg).RRsetNotUsed, true, ClassNONE, 0, TypeTXT},
+		{"Insert", (*Msg).Insert, false, ClassINET, 300, TypeTXT},
+		{"RemoveRRset", (*Msg).RemoveRRset, false, ClassANY, 0, TypeTXT},
+		{"RemoveName", (*Msg).RemoveName, false, ClassANY, 0, TypeANY},
+		{"Remove", (*Msg).Remove, false, ClassNONE, 0, TypeTXT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := RR_Header{Name: "a.example.", Rrtype: TypeTXT, Class: ClassCHAOS, Ttl: 300, Rdlength: 4}
+			rr := &TXT{Hdr: h, Txt: []string{"one"}}
+			bare := h
+			bare.Rdlength = 0
+			before := bare
+			input := []RR{rr, &bare}
+			want := []RR{&TXT{Hdr: h, Txt: []string{"one"}}, &before}
+			m := new(Msg).SetUpdate("example.")
+			tc.apply(m, input)
+			if input[0] != rr || input[1] != &bare || !reflect.DeepEqual(input, want) {
+				t.Fatalf("helper changed caller records: got %v, want %v", input, want)
+			}
+			got := m.Ns
+			if tc.prereq {
+				got = m.Answer
+			}
+			if len(got) != len(input) {
+				t.Fatalf("got %d records, want %d", len(got), len(input))
+			}
+			for i, r := range got {
+				hdr := r.Header()
+				if hdr.Name != h.Name || hdr.Class != tc.class || hdr.Ttl != tc.ttl || hdr.Rrtype != tc.rrtype {
+					t.Errorf("unexpected output header %d: %+v", i, *hdr)
+				}
+				hdr.Name = "changed.example."
+			}
+			if txt, ok := got[0].(*TXT); ok {
+				txt.Txt[0] = "changed"
+			}
+			if !reflect.DeepEqual(input, want) {
+				t.Errorf("editing the message changed caller records: %v", input)
+			}
+		})
+	}
+}
+
+func TestUpdatePrivateRRLiteral(t *testing.T) {
+	for _, apply := range []func(*Msg, []RR){(*Msg).Used, (*Msg).Insert, (*Msg).Remove} {
+		h := RR_Header{Name: "a.example.", Rrtype: 65300, Class: ClassCHAOS, Ttl: 300}
+		rr := &PrivateRR{Hdr: h}
+		apply(new(Msg).SetUpdate("example."), []RR{rr})
+		if rr.Hdr != h {
+			t.Errorf("caller record changed to %+v", rr.Hdr)
+		}
+	}
+	if Copy((*RR_Header)(nil)) != nil {
+		t.Error("Copy(nil *RR_Header) should return nil")
+	}
+}
 
 func TestDynamicUpdateParsing(t *testing.T) {
 	const prefix = "example.com. IN "

@@ -4,13 +4,11 @@ import (
 	"sync"
 )
 
-// ServeMux is an DNS request multiplexer. It matches the zone name of
-// each incoming request against a list of registered patterns add calls
-// the handler for the pattern that most closely matches the zone name.
+// ServeMux is a DNS request multiplexer. It dispatches each request to
+// the handler for the most specific registered zone containing the name.
 //
-// ServeMux is DNSSEC aware, meaning that queries for the DS record are
-// redirected to the parent zone (if that is also registered), otherwise
-// the child gets the query.
+// For DS queries at a registered zone's apex, ServeMux prefers the closest
+// registered ancestor. If none exists, the zone itself gets the query.
 //
 // ServeMux is also safe for concurrent access from multiple goroutines.
 //
@@ -40,10 +38,11 @@ func (mux *ServeMux) match(q string, t uint16) Handler {
 	var handler Handler
 	for off, end := 0, false; !end; off, end = NextLabel(q, off) {
 		if h, ok := mux.z[q[off:]]; ok {
-			if t != TypeDS {
+			if t != TypeDS || off != 0 {
 				return h
 			}
-			// Continue for DS to see if we have a parent too, if so delegate to the parent
+			// DS belongs above the cut (RFC 4035 §3.1.4.1, Erratum 5226).
+			// Keep the exact match only as a fallback if no ancestor is served.
 			handler = h
 		}
 	}
@@ -87,9 +86,7 @@ func (mux *ServeMux) HandleRemove(pattern string) {
 // ServeDNS dispatches the request to the handler whose pattern most
 // closely matches the request message.
 //
-// ServeDNS is DNSSEC aware, meaning that queries for the DS record
-// are redirected to the parent zone (if that is also registered),
-// otherwise the child gets the query.
+// See [ServeMux] for how DS queries are routed at zone cuts.
 //
 // If no handler is found, or there is no question, a standard REFUSED
 // message is returned

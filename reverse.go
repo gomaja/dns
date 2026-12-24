@@ -13,6 +13,9 @@ var StringToOpcode = reverseInt(OpcodeToString)
 var StringToRcode = reverseInt(RcodeToString)
 
 func init() {
+	// Preserve the TSIG spelling of code 16 alongside EDNS BADVERS.
+	StringToRcode["BADSIG"] = RcodeBadSig
+
 	// Preserve previous NOTIMP typo, see github.com/miekg/dns/issues/733.
 	StringToRcode["NOTIMPL"] = RcodeNotImplemented
 }
