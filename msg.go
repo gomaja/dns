@@ -831,7 +831,7 @@ func (dns *Msg) packBufferWithCompressionMap(buf []byte, compression compression
 	return msg[:off], nil
 }
 
-func (dns *Msg) unpack(dh Header, msg []byte, off int) (err error) {
+func (dns *Msg) unpack(dh Header, msg []byte, off int, strictQuestions bool) (err error) {
 	// If we are at the end of the message we should return *just* the
 	// header. This can still be useful to the caller. 9.9.9.9 sends these
 	// when responding with REFUSED for instance.
@@ -848,7 +848,7 @@ func (dns *Msg) unpack(dh Header, msg []byte, off int) (err error) {
 	for i := 0; i < int(dh.Qdcount); i++ {
 		off1 := off
 		var q Question
-		q, off, err = unpackQuestion(msg, off)
+		q, off, err = unpackQuestion(msg, off, strictQuestions)
 		if err != nil {
 			return err
 		}
@@ -894,7 +894,7 @@ func (dns *Msg) Unpack(msg []byte) (err error) {
 	}
 
 	dns.setHdr(dh)
-	return dns.unpack(dh, msg, off)
+	return dns.unpack(dh, msg, off, false)
 }
 
 // Convert a complete message to a string with dig-like output.
@@ -1125,7 +1125,7 @@ func (q *Question) pack(msg []byte, off int, compression compressionMap, compres
 	return off, nil
 }
 
-func unpackQuestion(msg []byte, off int) (Question, int, error) {
+func unpackQuestion(msg []byte, off int, strict bool) (Question, int, error) {
 	var (
 		q   Question
 		err error
@@ -1134,23 +1134,21 @@ func unpackQuestion(msg []byte, off int) (Question, int, error) {
 	if err != nil {
 		return q, off, fmt.Errorf("bad question name: %w", err)
 	}
-	if off == len(msg) {
+	// RFC 1035 §4.1.2 requires both fields in a request. Msg.Unpack
+	// also handles replies that end at a question field boundary.
+	if !strict && off == len(msg) {
 		return q, off, nil
 	}
 	q.Qtype, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return q, off, fmt.Errorf("bad question qtype: %w", err)
 	}
-	if off == len(msg) {
+	if !strict && off == len(msg) {
 		return q, off, nil
 	}
 	q.Qclass, off, err = unpackUint16(msg, off)
 	if err != nil {
 		return q, off, fmt.Errorf("bad question qclass: %w", err)
-	}
-
-	if off == len(msg) {
-		return q, off, nil
 	}
 
 	return q, off, nil

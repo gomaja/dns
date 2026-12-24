@@ -3,6 +3,7 @@
 package dns
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -50,7 +51,9 @@ type ResponseWriter interface {
 	Write([]byte) (int, error)
 	// Close closes the connection.
 	Close() error
-	// TsigStatus returns the status of the Tsig.
+	// TsigStatus returns the TSIG verification error, or nil for a verified
+	// or unsigned request. A signed request without a provider or secrets
+	// returns ErrSecret.
 	TsigStatus() error
 	// TsigTimersOnly sets the tsig timers only boolean.
 	TsigTimersOnly(bool)
@@ -188,10 +191,9 @@ type DecorateReader func(Reader) Reader
 // Implementations should never return a nil Writer.
 type DecorateWriter func(Writer) Writer
 
-// MsgInvalidFunc is a listener hook for observing incoming messages that were discarded
-// because they could not be parsed.
-// Every message that is read by a Reader will eventually be provided to the Handler,
-// rejected (or ignored) by the MsgAcceptFunc, or passed to this function.
+// MsgInvalidFunc observes malformed messages and unsupported EDNS versions.
+// Each message accepted by MsgAcceptFunc is passed to exactly one of
+// MsgInvalidFunc or the Handler. Short headers go directly to MsgInvalidFunc.
 type MsgInvalidFunc func(m []byte, err error)
 
 var DefaultMsgInvalidFunc MsgInvalidFunc = defaultMsgInvalidFunc
@@ -215,11 +217,15 @@ type Server struct {
 	// Default buffer size to use to read incoming UDP messages. If not set
 	// it defaults to MinMsgSize (512 B).
 	UDPSize int
+	// UDP payload size advertised in server-generated EDNS error replies.
+	// If zero, UDPSize clamped to [MinMsgSize, DefaultMsgSize] is used.
+	// Values below MinMsgSize are clamped to MinMsgSize. This does not change the read buffer.
+	EDNS0UDPSize uint16
 	// The net.Conn.SetReadTimeout value for new connections, defaults to 2 * time.Second.
 	ReadTimeout time.Duration
 	// The net.Conn.SetWriteTimeout value for new connections, defaults to 2 * time.Second.
 	WriteTimeout time.Duration
-	// TCP idle timeout for multiple queries, if nil, defaults to 8 * time.Second (RFC 5966).
+	// TCP idle timeout for multiple queries, if nil, defaults to 8 * time.Second (RFC 7766 §6.2.3).
 	IdleTimeout func() time.Duration
 	// An implementation of the TsigProvider interface. If defined it replaces TsigSecret and is used for all TSIG operations.
 	TsigProvider TsigProvider
@@ -244,7 +250,7 @@ type Server struct {
 	// AcceptMsgFunc will check the incoming message and will reject it early in the process.
 	// By default DefaultMsgAcceptFunc will be used.
 	MsgAcceptFunc MsgAcceptFunc
-	// MsgInvalidFunc is optional, will be called if a message is received but cannot be parsed.
+	// MsgInvalidFunc is called for messages that fail parsing or request validation.
 	MsgInvalidFunc MsgInvalidFunc
 
 	// Shutdown handling
@@ -274,9 +280,10 @@ func (srv *Server) isStarted() bool {
 	return started
 }
 
-func makeUDPBuffer(size int) func() interface{} {
-	return func() interface{} {
-		return make([]byte, size)
+func makeUDPBuffer(size int) func() any {
+	return func() any {
+		m := make([]byte, size)
+		return &m
 	}
 }
 
@@ -544,10 +551,8 @@ func (srv *Server) serveUDP(l net.PacketConn) error {
 			return err
 		}
 		if len(m) < headerSize {
-			if cap(m) == srv.UDPSize {
-				srv.udpPool.Put(m[:srv.UDPSize])
-			}
 			srv.MsgInvalidFunc(m, ErrShortRead)
+			srv.putUDPBuffer(m)
 			continue
 		}
 		wg.Add(1)
@@ -625,65 +630,158 @@ func (srv *Server) serveUDPPacket(wg *sync.WaitGroup, m []byte, u net.PacketConn
 	wg.Done()
 }
 
+func (srv *Server) putUDPBuffer(m []byte) {
+	if cap(m) == srv.UDPSize {
+		m = m[:cap(m)]
+		srv.udpPool.Put(&m)
+	}
+}
+
 func (srv *Server) serveDNS(m []byte, w *response) {
+	req := srv.acceptRequest(m, w)
+	if w.udp != nil {
+		srv.putUDPBuffer(m)
+	}
+	if req != nil {
+		srv.Handler.ServeDNS(w, req)
+	}
+}
+
+// acceptRequest returns a request for the handler or handles its rejection.
+func (srv *Server) acceptRequest(m []byte, w *response) *Msg {
 	dh, off, err := unpackMsgHdr(m, 0)
 	if err != nil {
 		srv.MsgInvalidFunc(m, err)
-		// Let client hang, they are sending crap; any reply can be used to amplify.
-		return
+		return nil
 	}
 
 	req := new(Msg)
 	req.setHdr(dh)
-
 	switch action := srv.MsgAcceptFunc(dh); action {
 	case MsgAccept:
-		err := req.unpack(dh, m, off)
-		if err == nil {
-			break
-		}
-
-		srv.MsgInvalidFunc(m, err)
-		fallthrough
+		// Each accepted request must reach exactly one of MsgInvalidFunc
+		// and ServeDNS, including errors answered by the server.
 	case MsgReject, MsgRejectNotImplemented:
-		opcode := req.Opcode
-		req.SetRcodeFormatError(req)
-		req.Truncated = false
-		req.RecursionAvailable = false
-		req.AuthenticatedData = false
-		req.Zero = false
+		rcode := RcodeFormatError
 		if action == MsgRejectNotImplemented {
-			req.Opcode = opcode
-			req.Rcode = RcodeNotImplemented
+			rcode = RcodeNotImplemented
 		}
+		srv.reject(w, req, rejectionOPT(dh, m), rcode)
+		return nil
+	default: // MsgIgnore
+		return nil
+	}
 
-		// Are we allowed to delete any OPT records here?
-		req.Ns, req.Answer, req.Extra = nil, nil, nil
-
-		w.WriteMsg(req)
-		fallthrough
-	case MsgIgnore:
-		if w.udp != nil && cap(m) == srv.UDPSize {
-			srv.udpPool.Put(m[:srv.UDPSize])
+	// A datagram cut at UDPSize no longer matches its counts and fails here.
+	if err = req.unpack(dh, m, off, true); err == nil {
+		err = req.checkRequest(dh)
+	}
+	opt := req.IsEdns0()
+	rcode := RcodeFormatError
+	if err == nil {
+		w.verifyTSIG(m, req.IsTsig())
+		// RFC 8945 §5.2: a failed TSIG check comes first, and the handler
+		// answers it. RFC 6891 §6.1.3: any other unknown version is BADVERS.
+		if opt == nil || opt.Version() == 0 || w.tsigStatus != nil {
+			return req
 		}
+		rcode = RcodeBadVers
+		err = &Error{err: "unsupported EDNS version"}
+	} else if opt == nil {
+		// A later malformed record can cause unpack to discard all of Extra.
+		opt = rejectionOPT(dh, m)
+	}
+	srv.MsgInvalidFunc(m, err)
+	srv.reject(w, req, opt, rcode)
+	return nil
+}
 
+func (w *response) verifyTSIG(m []byte, t *TSIG) {
+	// TCP reuses the response writer across requests.
+	w.tsigStatus, w.tsigRequestMAC, w.tsigTimersOnly = nil, "", false
+	if t == nil {
 		return
 	}
+	if w.tsigProvider == nil {
+		w.tsigStatus = ErrSecret
+		return
+	}
+	// Verification rewrites the ID and ARCOUNT. Keep the original wire
+	// message intact for MsgInvalidFunc.
+	w.tsigStatus = TsigVerifyWithProvider(bytes.Clone(m), w.tsigProvider, "", false)
+	w.tsigRequestMAC = t.MAC
+}
 
-	w.tsigStatus = nil
-	if w.tsigProvider != nil {
-		if t := req.IsTsig(); t != nil {
-			w.tsigStatus = TsigVerifyWithProvider(m, w.tsigProvider, "", false)
-			w.tsigTimersOnly = false
-			w.tsigRequestMAC = t.MAC
+// rejectionOPT locates the OPT on an early rejection. MsgAcceptFunc rejects
+// messages so that they are not decoded, so names are only skipped here.
+func rejectionOPT(dh Header, m []byte) *OPT {
+	if dh.Arcount == 0 {
+		return nil
+	}
+	off, ok := headerSize, false
+	for range dh.Qdcount {
+		if off, ok = skipName(m, off); !ok || off+4 > len(m) {
+			return nil
+		}
+		off += 4
+	}
+	beforeExtra := int(dh.Ancount) + int(dh.Nscount)
+	for i := range beforeExtra + int(dh.Arcount) {
+		if off, ok = skipName(m, off); !ok || off+10 > len(m) {
+			return nil
+		}
+		rr := m[off:]
+		off += 10 + int(binary.BigEndian.Uint16(rr[8:]))
+		if off > len(m) {
+			return nil
+		}
+		if i >= beforeExtra && binary.BigEndian.Uint16(rr) == TypeOPT {
+			return &OPT{Hdr: RR_Header{Rrtype: TypeOPT, Ttl: binary.BigEndian.Uint32(rr[4:])}}
 		}
 	}
+	return nil
+}
 
-	if w.udp != nil && cap(m) == srv.UDPSize {
-		srv.udpPool.Put(m[:srv.UDPSize])
+// skipName returns the offset after the name at off without decoding it or
+// following a compression pointer.
+func skipName(m []byte, off int) (int, bool) {
+	for off < len(m) {
+		switch c := int(m[off]); {
+		case c == 0:
+			return off + 1, true
+		case c >= 0xC0:
+			return off + 2, true
+		case c >= 0x40: // reserved label types
+			return 0, false
+		default:
+			off += 1 + c
+		}
 	}
+	return 0, false
+}
 
-	srv.Handler.ServeDNS(w, req) // Writes back to the client
+func (srv *Server) reject(w *response, req *Msg, opt *OPT, rcode int) {
+	// RFC 1035 §4.1.1 (Erratum 7587). Copy the ID and opcode into a
+	// fresh header so response-only flags cannot leak from the request.
+	reply := new(Msg).SetRcode(req, rcode)
+	if opt != nil {
+		// RFC 6891 §§6.1.1, 6.2.3, 6.2.4, 7 and RFC 6840 §5.6. Advertise
+		// our size, copy DO and never echo the request's options.
+		size := srv.EDNS0UDPSize
+		if size == 0 {
+			size = uint16(min(max(srv.UDPSize, MinMsgSize), DefaultMsgSize))
+		} else if size < MinMsgSize {
+			size = MinMsgSize
+		}
+		reply.SetEdns0(size, opt.Do())
+	}
+	if rcode == RcodeBadVers && w.tsigStatus == nil {
+		if t := req.IsTsig(); t != nil {
+			// RFC 8945 §5.3. Use the verified key and request MAC.
+			reply.SetTsig(t.Hdr.Name, t.Algorithm, 300, time.Now().Unix())
+		}
+	}
+	_ = w.WriteMsg(reply)
 }
 
 func (srv *Server) readTCP(conn net.Conn, timeout time.Duration) ([]byte, error) {
@@ -702,6 +800,12 @@ func (srv *Server) readTCP(conn net.Conn, timeout time.Duration) ([]byte, error)
 		return nil, err
 	}
 
+	// An empty frame is not a DNS message and must not extend the idle
+	// timeout (RFC 7766 §§6.2.3, 8).
+	if length == 0 {
+		return nil, ErrShortRead
+	}
+
 	m := make([]byte, length)
 	if _, err := io.ReadFull(conn, m); err != nil {
 		return nil, err
@@ -718,14 +822,13 @@ func (srv *Server) readUDP(conn *net.UDPConn, timeout time.Duration) ([]byte, *S
 	}
 	srv.lock.RUnlock()
 
-	m := srv.udpPool.Get().([]byte)
+	m := *srv.udpPool.Get().(*[]byte)
 	n, s, err := ReadFromSessionUDP(conn, m)
 	if err != nil {
-		srv.udpPool.Put(m)
+		srv.putUDPBuffer(m)
 		return nil, nil, err
 	}
-	m = m[:n]
-	return m, s, nil
+	return m[:n], s, nil
 }
 
 func (srv *Server) readPacketConn(conn net.PacketConn, timeout time.Duration) ([]byte, net.Addr, error) {
@@ -736,14 +839,13 @@ func (srv *Server) readPacketConn(conn net.PacketConn, timeout time.Duration) ([
 	}
 	srv.lock.RUnlock()
 
-	m := srv.udpPool.Get().([]byte)
+	m := *srv.udpPool.Get().(*[]byte)
 	n, addr, err := conn.ReadFrom(m)
 	if err != nil {
-		srv.udpPool.Put(m)
+		srv.putUDPBuffer(m)
 		return nil, nil, err
 	}
-	m = m[:n]
-	return m, addr, nil
+	return m[:min(n, len(m))], addr, nil
 }
 
 // WriteMsg implements the ResponseWriter.WriteMsg method.

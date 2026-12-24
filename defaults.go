@@ -117,7 +117,7 @@ func (dns *Msg) SetTsig(z, algo string, fudge uint16, timesigned int64) *Msg {
 }
 
 // SetEdns0 appends a EDNS0 OPT RR to the message.
-// TSIG should always the last RR in a message.
+// Call SetEdns0 before SetTsig (RFC 6891 §6.1.1).
 func (dns *Msg) SetEdns0(udpsize uint16, do bool) *Msg {
 	e := new(OPT)
 	e.Hdr.Name = "."
@@ -128,6 +128,47 @@ func (dns *Msg) SetEdns0(udpsize uint16, do bool) *Msg {
 	}
 	dns.Extra = append(dns.Extra, e)
 	return dns
+}
+
+// checkRequest applies the wire constraints that the general-purpose
+// Unpack, IsTsig and IsEdns0 methods intentionally leave to their callers.
+func (dns *Msg) checkRequest(dh Header) error {
+	// RFC 1035 §§4.1.1–4.1.2. A header alone can be useful in a reply,
+	// but every section advertised by a request must actually be present.
+	if len(dns.Question) != int(dh.Qdcount) || len(dns.Answer) != int(dh.Ancount) ||
+		len(dns.Ns) != int(dh.Nscount) || len(dns.Extra) != int(dh.Arcount) {
+		return ErrShortRead
+	}
+	if dns.Opcode == OpcodeQuery && dh.Qdcount > 1 { // RFC 9619 §4
+		return &Error{err: "multiple questions in QUERY"}
+	}
+
+	// RFC 8945 §5.2 (Erratum 7983) and RFC 6891 §§6.1.1–6.1.2.
+	for _, section := range [][]RR{dns.Answer, dns.Ns} {
+		for _, rr := range section {
+			switch rr.(type) {
+			case *TSIG:
+				return errTsigPosition
+			case *OPT:
+				return &Error{err: "OPT outside Additional"}
+			}
+		}
+	}
+	seenOPT := false
+	for i, rr := range dns.Extra {
+		switch v := rr.(type) {
+		case *TSIG:
+			if i != len(dns.Extra)-1 {
+				return errTsigPosition
+			}
+		case *OPT:
+			if seenOPT || v.Hdr.Name != "." {
+				return &Error{err: "invalid or duplicate OPT"}
+			}
+			seenOPT = true
+		}
+	}
+	return nil
 }
 
 // IsTsig checks if the message has a TSIG record as the last record
