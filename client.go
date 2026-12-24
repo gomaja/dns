@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"time"
 )
@@ -36,6 +37,8 @@ type Conn struct {
 	TsigSecret     map[string]string // secret(s) for Tsig map[<zonename>]<base64 secret>, zonename must be in canonical form (lowercase, fqdn, see RFC 4034 Section 6.2)
 	TsigProvider   TsigProvider      // An implementation of the TsigProvider interface. If defined it replaces TsigSecret and is used for all TSIG operations.
 	tsigRequestMAC string
+	tsigRequestKey string
+	tsigRequestAlg string
 }
 
 func (co *Conn) tsigProvider() TsigProvider {
@@ -228,14 +231,7 @@ func (c *Client) ExchangeWithConnContext(ctx context.Context, m *Msg, co *Conn) 
 	}
 
 	if isPacketConn(co.Conn) {
-		for {
-			r, err = co.ReadMsg()
-			// Ignore replies with mismatched IDs because they might be
-			// responses to earlier queries that timed out.
-			if err != nil || r.Id == m.Id {
-				break
-			}
-		}
+		r, err = co.readMsg(&m.Id)
 	} else {
 		r, err = co.ReadMsg()
 		if err == nil && r.Id != m.Id {
@@ -247,28 +243,55 @@ func (c *Client) ExchangeWithConnContext(ctx context.Context, m *Msg, co *Conn) 
 }
 
 // ReadMsg reads a message from the connection co.
-// If the received message contains a TSIG record the transaction signature
-// is verified. This method always tries to return the message, however if an
+// It verifies any TSIG and requires a matching TSIG after a signed request.
+// This method always tries to return the message, however if an
 // error is returned there are no guarantees that the returned message is a
 // valid representation of the packet read.
 func (co *Conn) ReadMsg() (*Msg, error) {
-	p, err := co.ReadMsgHeader(nil)
-	if err != nil {
-		return nil, err
-	}
+	return co.readMsg(nil)
+}
 
-	m := new(Msg)
-	if err := m.Unpack(p); err != nil {
-		// If an error was returned, we still want to allow the user to use
-		// the message, but naively they can just check err if they don't want
-		// to use an erroneous message
+func (co *Conn) readMsg(udpID *uint16) (*Msg, error) {
+	for {
+		p, err := co.ReadMsgHeader(nil)
+		if err != nil {
+			return nil, err
+		}
+		m := new(Msg)
+		if err := m.Unpack(p); err != nil {
+			return m, err
+		}
+		// A late UDP reply belongs to a different request and MAC.
+		if udpID != nil && m.Id != *udpID {
+			continue
+		}
+		if err := co.checkTsig(m); err != nil {
+			return m, err
+		}
+		if m.IsTsig() != nil {
+			err = TsigVerifyWithProvider(p, co.tsigProvider(), co.tsigRequestMAC, false)
+		}
 		return m, err
 	}
-	if t := m.IsTsig(); t != nil {
-		// Need to work on the original message p, as that was used to calculate the tsig.
-		err = TsigVerifyWithProvider(p, co.tsigProvider(), co.tsigRequestMAC, false)
+}
+
+// RFC 8945 §§5.3–5.4: a signed request requires an answer signed with
+// the same key and algorithm, even when other keys are configured.
+func (co *Conn) checkTsig(m *Msg) error {
+	if co.tsigRequestKey == "" {
+		return nil
 	}
-	return m, err
+	ts := m.IsTsig()
+	if ts == nil {
+		return ErrNoSig
+	}
+	if CanonicalName(ts.Hdr.Name) != co.tsigRequestKey {
+		return ErrKey
+	}
+	if CanonicalName(ts.Algorithm) != co.tsigRequestAlg {
+		return ErrKeyAlg
+	}
+	return nil
 }
 
 // ReadMsgHeader reads a DNS message, parses and populates hdr (when hdr is not nil).
@@ -340,12 +363,34 @@ func (co *Conn) Read(p []byte) (n int, err error) {
 // WriteMsg sends a message through the connection co.
 // If the message m contains a TSIG record the transaction
 // signature is calculated.
-func (co *Conn) WriteMsg(m *Msg) (err error) {
+func (co *Conn) WriteMsg(m *Msg) error {
+	return co.writeMsg(m, co.tsigProvider(), false)
+}
+
+func (co *Conn) writeMsg(m *Msg, provider TsigProvider, timersOnly bool) (err error) {
 	var out []byte
-	if t := m.IsTsig(); t != nil {
-		// Set tsigRequestMAC for the next read, although only used in zone transfers.
-		out, co.tsigRequestMAC, err = TsigGenerateWithProvider(m, co.tsigProvider(), co.tsigRequestMAC, false)
+	if ts := m.IsTsig(); ts != nil {
+		if provider == nil {
+			return ErrSecret
+		}
+		// Sign a copy. The signer strips the TSIG and fills in its fields,
+		// and m must stay intact for retries and concurrent sends.
+		signed, stub := *m, *ts
+		if !m.Response {
+			// RFC 8945 §§4.2, 5.1: each request starts a new MAC chain, and
+			// its Original ID is its own message ID.
+			co.tsigRequestMAC = ""
+			co.tsigRequestKey = CanonicalName(ts.Hdr.Name)
+			co.tsigRequestAlg = CanonicalName(ts.Algorithm)
+			timersOnly = false
+			stub.OrigId = m.Id
+		}
+		signed.Extra = append(slices.Clone(m.Extra[:len(m.Extra)-1]), &stub)
+		out, co.tsigRequestMAC, err = TsigGenerateWithProvider(&signed, provider, co.tsigRequestMAC, timersOnly)
 	} else {
+		if !m.Response && (co.tsigRequestKey != "" || co.tsigRequestMAC != "") {
+			co.tsigRequestKey, co.tsigRequestAlg, co.tsigRequestMAC = "", "", ""
+		}
 		out, err = m.Pack()
 	}
 	if err != nil {

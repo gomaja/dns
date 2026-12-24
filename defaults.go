@@ -3,6 +3,7 @@ package dns
 import (
 	"errors"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -102,9 +103,8 @@ func (dns *Msg) SetAxfr(z string) *Msg {
 	return dns
 }
 
-// SetTsig appends a TSIG RR to the message.
-// This is only a skeleton TSIG RR that is added as the last RR in the
-// additional section. The TSIG is calculated when the message is being send.
+// SetTsig sets or replaces the TSIG RR at the end of the additional section.
+// The signature is calculated when the message is sent.
 func (dns *Msg) SetTsig(z, algo string, fudge uint16, timesigned int64) *Msg {
 	t := new(TSIG)
 	t.Hdr = RR_Header{z, TypeTSIG, ClassANY, 0, 0}
@@ -112,7 +112,14 @@ func (dns *Msg) SetTsig(z, algo string, fudge uint16, timesigned int64) *Msg {
 	t.Fudge = fudge
 	t.TimeSigned = uint64(timesigned)
 	t.OrigId = dns.Id
-	dns.Extra = append(dns.Extra, t)
+	// RFC 8945 §5.1 requires exactly one TSIG, even if other records
+	// were added after a previous call to SetTsig.
+	// Copy first, another message may share the slice.
+	extra := slices.DeleteFunc(slices.Clone(dns.Extra), func(rr RR) bool {
+		_, ok := rr.(*TSIG)
+		return ok
+	})
+	dns.Extra = append(extra, t)
 	return dns
 }
 

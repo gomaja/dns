@@ -76,8 +76,17 @@ func (key tsigHMACProvider) Verify(msg []byte, t *TSIG) error {
 
 type tsigSecretProvider map[string]string
 
+func (ts tsigSecretProvider) lookup(name string) (string, bool) {
+	// RFC 4343 §3. Also support existing maps keyed by the original spelling.
+	key, ok := ts[CanonicalName(name)]
+	if !ok {
+		key, ok = ts[name]
+	}
+	return key, ok
+}
+
 func (ts tsigSecretProvider) Generate(msg []byte, t *TSIG) ([]byte, error) {
-	key, ok := ts[t.Hdr.Name]
+	key, ok := ts.lookup(t.Hdr.Name)
 	if !ok {
 		return nil, ErrSecret
 	}
@@ -85,7 +94,7 @@ func (ts tsigSecretProvider) Generate(msg []byte, t *TSIG) ([]byte, error) {
 }
 
 func (ts tsigSecretProvider) Verify(msg []byte, t *TSIG) error {
-	key, ok := ts[t.Hdr.Name]
+	key, ok := ts.lookup(t.Hdr.Name)
 	if !ok {
 		return ErrSecret
 	}
