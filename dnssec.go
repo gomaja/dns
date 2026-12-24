@@ -383,13 +383,13 @@ func (rr *RRSIG) Verify(k *DNSKEY, rrset []RR) error {
 	// class and name matches the RRSIG record.
 	// Also checks RFC 4035 5.3.1 the number of labels in the RRset owner
 	// name MUST be greater than or equal to the value in the RRSIG RR's Labels field.
-	// RFC 4035 5.3.1 Signer's Name MUST be the name of the zone that [contains the RRset].
-	// Since we don't have SOA info, checking suffix may be the best we can do...?
+	// RFC 4035 §5.3.1 requires the signer to name the zone containing the RRset.
+	// Without delegation data we can only check that the owner is at or below that name.
 	if h0 := rrset[0].Header(); h0.Class != rr.Hdr.Class ||
 		h0.Rrtype != rr.TypeCovered ||
 		uint8(CountLabel(h0.Name)) < rr.Labels ||
 		!equal(h0.Name, rr.Hdr.Name) ||
-		!strings.HasSuffix(CanonicalName(h0.Name), signerName) {
+		!IsSubDomain(signerName, CanonicalName(h0.Name)) {
 
 		return ErrRRset
 	}
