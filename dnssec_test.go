@@ -158,6 +158,58 @@ func TestSignVerify(t *testing.T) {
 	}
 }
 
+func TestRRSIGVerifySignerName(t *testing.T) {
+	priv := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+	pub := toBase64(priv.Public().(ed25519.PublicKey))
+
+	for _, tc := range []struct {
+		signer, owner string
+		wantErr       error
+	}{
+		{"le.com.", "google.com.", ErrRRset},
+		{"ample.org.", "example.org.", ErrRRset},
+		{"bar.example.", "foobar.example.", ErrRRset},
+		{"b.example.", `a\.b.example.`, ErrRRset},
+		{"a.example.", "b.example.", ErrRRset},
+		{"sub.example.", "example.", ErrRRset},
+		{"le.com", "google.com", ErrRRset},
+
+		{"example.com.", "example.com.", nil},
+		{"example.com.", "www.example.com.", nil},
+		{"example.com.", "a.b.example.com.", nil},
+		{"EXAMPLE.COM.", "www.example.com.", nil},
+		{"example.com.", "www.Example.COM.", nil},
+		{".", "com.", nil},
+		{".", ".", nil},
+		{"example.com.", "*.example.com.", nil},
+		{"example.", `a\.b.example.`, nil},
+		{"b.example.", `a\\.b.example.`, nil},
+		{"example.com", "www.example.com.", nil},
+		{"example.com.", "www.example.com", nil},
+	} {
+		t.Run(tc.signer+"/"+tc.owner, func(t *testing.T) {
+			key := &DNSKEY{
+				Hdr:       RR_Header{Name: Fqdn(tc.signer), Rrtype: TypeDNSKEY, Class: ClassINET},
+				Flags:     ZONE,
+				Protocol:  3,
+				Algorithm: ED25519,
+				PublicKey: pub,
+			}
+			rrset := []RR{&TXT{
+				Hdr: RR_Header{Name: tc.owner, Rrtype: TypeTXT, Class: ClassINET},
+				Txt: []string{"test"},
+			}}
+			sig := &RRSIG{SignerName: tc.signer, KeyTag: key.KeyTag(), Algorithm: key.Algorithm}
+			if err := sig.Sign(priv, rrset); err != nil {
+				t.Fatal(err)
+			}
+			if err := sig.Verify(key, rrset); err != tc.wantErr {
+				t.Errorf("Verify returned %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // Test if RRSIG.Verify() conforms to RFC 4035 Section 5.3.1
 func TestShouldNotVerifyInvalidSig(t *testing.T) {
 	// The RRSIG RR and the RRset MUST have the same owner name
