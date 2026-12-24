@@ -15,6 +15,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/big"
+	"reflect"
 	"strconv"
 	"strings"
 )
@@ -576,10 +577,68 @@ func intToBytes(i *big.Int, length int) []byte {
 	return buf
 }
 
+// The single-RR API has no section context and historically permits
+// incomplete records. Message decoding must distinguish RFC 2136 sections.
+type rrSection uint8
+
+const (
+	ordinaryRR rrSection = iota
+	prerequisiteRR
+	updateRR
+	standaloneRR
+)
+
+func (dns *Msg) rrSections() (answer, authority rrSection) {
+	if dns.Opcode == OpcodeUpdate {
+		return prerequisiteRR, updateRR
+	}
+	return ordinaryRR, ordinaryRR
+}
+
+// RFC 2136 §§2.4.1–2.4.5, 2.5.2–2.5.4. NONE in the Update section
+// deletes a specific RR, even when its RDATA consists entirely of zeros.
+func (s rrSection) meta(h *RR_Header) bool {
+	if s == ordinaryRR || h.Ttl != 0 || h.Rdlength != 0 {
+		return false
+	}
+	return h.Class == ClassANY || (s == prerequisiteRR && h.Class == ClassNONE)
+}
+
+func (s rrSection) forPack(rr RR) RR {
+	if s == ordinaryRR || rr == nil {
+		return rr
+	}
+	h := rr.Header()
+	if !s.meta(h) {
+		return rr
+	}
+	switch rr.(type) {
+	case *ANY, *RR_Header:
+		return h
+	}
+	// Rdlength alone is inconclusive on locally constructed records
+	// (including TSIG, which also uses class ANY). Compare only RDATA.
+	newRR := TypeToRR[h.Rrtype]
+	if newRR == nil {
+		return rr
+	}
+	empty := newRR()
+	if rr.isDuplicate(empty) {
+		return h
+	}
+	// isDuplicate is always false for private types.
+	if p, ok := rr.(*PrivateRR); ok {
+		if e, ok := empty.(*PrivateRR); ok && reflect.DeepEqual(p.Data, e.Data) {
+			return h
+		}
+	}
+	return rr
+}
+
 // PackRR packs a resource record rr into msg[off:].
 // See PackDomainName for documentation about the compression.
 func PackRR(rr RR, msg []byte, off int, compression map[string]int, compress bool) (off1 int, err error) {
-	headerEnd, off1, err := packRR(rr, msg, off, compressionMap{ext: compression}, compress)
+	headerEnd, off1, err := packRR(standaloneRR.forPack(rr), msg, off, compressionMap{ext: compression}, compress)
 	if err == nil {
 		// packRR no longer sets the Rdlength field on the rr, but
 		// callers might be expecting it so we set it here.
@@ -613,19 +672,29 @@ func packRR(rr RR, msg []byte, off int, compression compressionMap, compress boo
 	return headerEnd, off1, nil
 }
 
+var errTruncatedRdata = fmt.Errorf("%w: missing required field", ErrRdata)
+
 // UnpackRR unpacks msg[off:] into an RR.
 func UnpackRR(msg []byte, off int) (rr RR, off1 int, err error) {
+	return standaloneRR.unpackRR(msg, off)
+}
+
+func (s rrSection) unpackRR(msg []byte, off int) (rr RR, off1 int, err error) {
 	h, off, msg, err := unpackHeader(msg, off)
 	if err != nil {
 		return nil, len(msg), err
 	}
 
-	return UnpackRRWithHeader(h, msg, off)
+	return s.unpackRRWithHeader(h, msg, off)
 }
 
 // UnpackRRWithHeader unpacks the record type specific payload given an existing
 // RR_Header.
 func UnpackRRWithHeader(h RR_Header, msg []byte, off int) (rr RR, off1 int, err error) {
+	return standaloneRR.unpackRRWithHeader(h, msg, off)
+}
+
+func (s rrSection) unpackRRWithHeader(h RR_Header, msg []byte, off int) (rr RR, off1 int, err error) {
 	if newFn, ok := TypeToRR[h.Rrtype]; ok {
 		rr = newFn()
 		*rr.Header() = h
@@ -643,10 +712,23 @@ func UnpackRRWithHeader(h RR_Header, msg []byte, off int) (rr RR, off1 int, err 
 	}
 
 	if noRdata(h) {
-		return rr, off, nil
+		if s == standaloneRR || s.meta(&h) {
+			return rr, off, nil
+		}
+		// RFC 1035 §3.3.10, RFC 3123 §6, RFC 6891 §6.1.2 and
+		// RFC 3597 §3. ANY and NXNAME have no fields of their own.
+		// RFC 6763 §6.1: DNS-SD clients MUST accept a zero-length TXT.
+		switch rr.(type) {
+		case *NULL, *APL, *OPT, *RFC3597, *PrivateRR, *ANY, *NXNAME, *TXT:
+			return rr, off, nil
+		}
+		return nil, end, errTruncatedRdata
 	}
 
-	off, err = rr.unpack(msg, off)
+	off, err = rr.unpack(msg[:end], off)
+	if s == standaloneRR && err == errTruncatedRdata && off == end {
+		return rr, off, nil
+	}
 	if err != nil {
 		return nil, end, err
 	}
@@ -659,13 +741,13 @@ func UnpackRRWithHeader(h RR_Header, msg []byte, off int) (rr RR, off1 int, err 
 
 // unpackRRslice unpacks msg[off:] into an []RR.
 // If we cannot unpack the whole array, then it will return nil
-func unpackRRslice(l int, msg []byte, off int, mode unpackMode) (dst1 []RR, off1 int, err error) {
+func (s rrSection) unpackRRslice(l int, msg []byte, off int, mode unpackMode) (dst1 []RR, off1 int, err error) {
 	var r RR
 	// Don't pre-allocate, l may be under attacker control
 	var dst []RR
 	for i := 0; i < l; i++ {
 		off1 := off
-		r, off, err = UnpackRR(msg, off)
+		r, off, err = s.unpackRR(msg, off)
 		if err != nil {
 			off = len(msg)
 			break
@@ -815,14 +897,15 @@ func (dns *Msg) packBufferWithCompressionMap(buf []byte, compression compression
 			return nil, err
 		}
 	}
+	answer, authority := dns.rrSections()
 	for _, r := range dns.Answer {
-		_, off, err = packRR(r, msg, off, compression, compress)
+		_, off, err = packRR(answer.forPack(r), msg, off, compression, compress)
 		if err != nil {
 			return nil, err
 		}
 	}
 	for _, r := range dns.Ns {
-		_, off, err = packRR(r, msg, off, compression, compress)
+		_, off, err = packRR(authority.forPack(r), msg, off, compression, compress)
 		if err != nil {
 			return nil, err
 		}
@@ -872,12 +955,13 @@ func (dns *Msg) unpack(dh Header, msg []byte, off int, mode unpackMode) (err err
 		dns.Question = append(dns.Question, q)
 	}
 
-	dns.Answer, off, err = unpackRRslice(int(dh.Ancount), msg, off, mode)
+	answer, authority := dns.rrSections()
+	dns.Answer, off, err = answer.unpackRRslice(int(dh.Ancount), msg, off, mode)
 	if err == nil {
-		dns.Ns, off, err = unpackRRslice(int(dh.Nscount), msg, off, mode)
+		dns.Ns, off, err = authority.unpackRRslice(int(dh.Nscount), msg, off, mode)
 	}
 	if err == nil {
-		dns.Extra, off, err = unpackRRslice(int(dh.Arcount), msg, off, mode)
+		dns.Extra, off, err = ordinaryRR.unpackRRslice(int(dh.Arcount), msg, off, mode)
 	}
 	if err == nil && mode == unpackTransfer && off != len(msg) {
 		return &Error{err: "trailing data in transfer message"}
@@ -997,14 +1081,15 @@ func msgLenWithCompressionMap(dns *Msg, compression map[string]struct{}) int {
 	for _, r := range dns.Question {
 		l += r.len(l, compression)
 	}
+	answer, authority := dns.rrSections()
 	for _, r := range dns.Answer {
 		if r != nil {
-			l += r.len(l, compression)
+			l += answer.forPack(r).len(l, compression)
 		}
 	}
 	for _, r := range dns.Ns {
 		if r != nil {
-			l += r.len(l, compression)
+			l += authority.forPack(r).len(l, compression)
 		}
 	}
 	for _, r := range dns.Extra {

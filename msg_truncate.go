@@ -109,6 +109,8 @@ func (dns *Msg) truncateRRsets(size, reserve int) {
 	// Remember where the signed reply overflows. For TSIG, continue
 	// just far enough to tell whether the unsigned reply would fit.
 	sections := [...]*[]RR{&dns.Answer, &dns.Ns, &dns.Extra}
+	answer, authority := dns.rrSections()
+	kinds := [...]rrSection{answer, authority, ordinaryRR}
 	cut, fit := -1, 0
 	if off > size {
 		// The question fits only without TSIG. No ordinary RR can fit.
@@ -120,7 +122,7 @@ scan:
 			if rr == nil {
 				continue
 			}
-			_, off, err = packRR(rr, buf, off, compression, true)
+			_, off, err = packRR(kinds[i].forPack(rr), buf, off, compression, true)
 			if cut == -1 && (err != nil || off > size) {
 				cut, fit = i, n
 			}
@@ -140,7 +142,7 @@ scan:
 		*rest = (*rest)[:0]
 	}
 	var tc bool
-	*section, tc = dns.truncateSets(saved[cut], fit, section == &dns.Extra, buf, size)
+	*section, tc = dns.truncateSets(saved[cut], fit, section == &dns.Extra, kinds[cut], buf, size)
 	if !tc {
 		if section != &dns.Extra {
 			// Regrouping alone made this section fit. Go on with the rest.
@@ -226,7 +228,7 @@ func (dns *Msg) referralGlue() map[rrsetKey]bool {
 
 // Group even non-adjacent records by first appearance (RFC 2181 §5).
 // Keep signatures with the RRset they cover (RFC 4035 §§2.2, 3.1.1).
-func (dns Msg) truncateSets(rrs []RR, fit int, additional bool, buf []byte, size int) ([]RR, bool) {
+func (dns Msg) truncateSets(rrs []RR, fit int, additional bool, kind rrSection, buf []byte, size int) ([]RR, bool) {
 	var glue map[rrsetKey]bool
 	if additional {
 		glue = dns.referralGlue()
@@ -286,7 +288,7 @@ func (dns Msg) truncateSets(rrs []RR, fit int, additional bool, buf []byte, size
 	kept := make([]RR, 0, fit)
 	for i, key := range append(required, other...) {
 		for _, rr := range sets[key] {
-			_, off, err = packRR(rr, buf, off, compression, true)
+			_, off, err = packRR(kind.forPack(rr), buf, off, compression, true)
 			if err != nil || off > size {
 				return kept, i < len(required)
 			}

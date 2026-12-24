@@ -117,8 +117,8 @@ func TestDynamicUpdateUnpack(t *testing.T) {
 }
 
 func TestDynamicUpdateZeroRdataUnpack(t *testing.T) {
-	m := new(Msg)
-	rr := &RR_Header{Name: ".", Rrtype: 0, Class: 1, Ttl: ^uint32(0), Rdlength: 0}
+	m := new(Msg).SetUpdate(".")
+	rr := &RR_Header{Name: ".", Class: ClassANY}
 	m.Answer = []RR{rr, rr, rr, rr, rr}
 	m.Ns = m.Answer
 	for n, s := range TypeToString {
