@@ -417,32 +417,14 @@ func (co *Conn) checkTsig(m *Msg) error {
 // Returns message as a byte slice to be parsed with Msg.Unpack later on.
 // Note that error handling on the message body is not possible as only the header is parsed.
 func (co *Conn) ReadMsgHeader(hdr *Header) ([]byte, error) {
-	var (
-		p   []byte
-		n   int
-		err error
-	)
-
-	if isPacketConn(co.Conn) {
-		p = make([]byte, max(co.UDPSize, MinMsgSize))
-		n, err = co.Read(p)
-	} else {
-		var length uint16
-		if err := binary.Read(co.Conn, binary.BigEndian, &length); err != nil {
-			return nil, err
-		}
-
-		p = make([]byte, length)
-		n, err = io.ReadFull(co.Conn, p)
-	}
-
+	p, err := co.readFrame(nil, max(int(co.UDPSize), MinMsgSize))
 	if err != nil {
 		return nil, err
-	} else if n < headerSize {
+	}
+	if len(p) < headerSize {
 		return nil, ErrShortRead
 	}
 
-	p = p[:n]
 	if hdr != nil {
 		dh, _, err := unpackMsgHdr(p, 0)
 		if err != nil {
@@ -450,7 +432,41 @@ func (co *Conn) ReadMsgHeader(hdr *Header) ([]byte, error) {
 		}
 		*hdr = dh
 	}
-	return p, err
+	return p, nil
+}
+
+// readFrame can reuse scratch space for a series of transfer messages.
+// ReadMsgHeader passes nil because its caller owns the wire bytes.
+func (co *Conn) readFrame(buf []byte, udpSize int) ([]byte, error) {
+	if co.Conn == nil {
+		return nil, ErrConnEmpty
+	}
+	packet := isPacketConn(co.Conn)
+	size := udpSize
+	if !packet {
+		var err error
+		size, err = readTCPSize(co.Conn)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if cap(buf) < size {
+		buf = make([]byte, size)
+	}
+	buf = buf[:size]
+	if packet {
+		n, err := co.Conn.Read(buf)
+		return buf[:n], err
+	}
+	_, err := io.ReadFull(co.Conn, buf)
+	return buf, err
+}
+
+// RFC 7766 §8. The two length octets can arrive in separate reads.
+func readTCPSize(r io.Reader) (int, error) {
+	var prefix [2]byte
+	_, err := io.ReadFull(r, prefix[:])
+	return int(binary.BigEndian.Uint16(prefix[:])), err
 }
 
 // Read implements the net.Conn read method.
@@ -464,11 +480,11 @@ func (co *Conn) Read(p []byte) (n int, err error) {
 		return co.Conn.Read(p)
 	}
 
-	var length uint16
-	if err := binary.Read(co.Conn, binary.BigEndian, &length); err != nil {
+	length, err := readTCPSize(co.Conn)
+	if err != nil {
 		return 0, err
 	}
-	if int(length) > len(p) {
+	if length > len(p) {
 		return 0, io.ErrShortBuffer
 	}
 

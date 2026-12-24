@@ -35,6 +35,7 @@ type Transfer struct {
 	tsigLastMsgSigned bool
 	tsigUnsignedCount int
 	tsigUnsignedBuf   []byte
+	readBuf           []byte        // scratch for one frame, separate from the unsigned TSIG prefix
 	TLS               *tls.Config   // If set, require TLS 1.3 or later and the "dot" ALPN protocol.
 	MaxMessages       int           // Maximum number of inbound messages, zero for unlimited.
 	MaxDuration       time.Duration // Overall timeout for inbound transfer I/O, zero for no overall timeout.
@@ -138,6 +139,7 @@ func (t *Transfer) In(q *Msg, a string) (chan *Envelope, error) {
 	go func() {
 		err := t.receive(&state, deadline, env)
 		t.tsigUnsignedBuf = nil
+		t.readBuf = nil
 		if err != nil && !t.send(env, &Envelope{Error: err}) {
 			// RFC 5936 §6. An incomplete zone must not look complete.
 			// Replace an envelope the caller has not taken.
@@ -614,12 +616,12 @@ func validXfrRdata(rr RR, msg []byte) bool {
 // For TSIG transfers use In to receive only authenticated records. Unsigned
 // intermediate messages returned by ReadMsg await the next signature.
 func (t *Transfer) ReadMsg() (*Msg, error) {
-	p := make([]byte, MaxMsgSize)
-	n, err := t.Read(p)
+	p, err := t.readFrame(t.readBuf, MaxMsgSize)
 	if err != nil {
 		return nil, err
 	}
-	p = p[:n]
+	t.readBuf = p
+	p = slices.Clip(p)
 	dh, off, err := unpackMsgHdr(p, 0)
 	if err != nil {
 		return nil, err

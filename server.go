@@ -9,8 +9,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -57,7 +59,9 @@ type ResponseWriter interface {
 	// TsigTimersOnly sets the tsig timers only boolean.
 	TsigTimersOnly(bool)
 	// Hijack lets the caller take over the connection.
-	// After a call to Hijack(), the DNS package will not do anything with the connection.
+	// Once handed over, the server no longer manages the connection.
+	// With pipelining, the first Close or Hijack wins. Other handlers
+	// must finish before the connection can be handed over.
 	Hijack()
 }
 
@@ -68,14 +72,16 @@ type ConnectionStater interface {
 }
 
 type response struct {
-	closed         bool // connection has been closed
-	hijacked       bool // connection has been hijacked by handler
+	closed         atomic.Bool // connection has been closed
+	hijacked       bool        // connection has been hijacked by handler
+	cut            atomic.Bool // a TCP reply was cut short
 	tsigTimersOnly bool
 	tsigStatus     error
 	tsigRequestMAC string
 	tsigProvider   TsigProvider
 	udp            net.PacketConn // i/o connection if UDP was used
 	tcp            net.Conn       // i/o connection if TCP was used
+	pipeline       *tcpPipeline   // shared only by pipelined TCP requests
 	server         *Server        // tracks the TCP connection until Close or Hijack
 	writeTimeout   time.Duration  // fixed before handing the writer to the handler
 	udpSession     *SessionUDP    // oob data to get egress interface right
@@ -225,6 +231,7 @@ type Server struct {
 	// The net.Conn.SetReadTimeout value for new connections, defaults to 2 * time.Second.
 	ReadTimeout time.Duration
 	// Timeout for each TCP or TLS response write, defaulting to 2 seconds.
+	// After a failed write the connection is closed.
 	// A negative value disables the write deadline. UDP responses share a
 	// socket and have no per-response write deadline.
 	WriteTimeout time.Duration
@@ -243,6 +250,22 @@ type Server struct {
 	DecorateWriter DecorateWriter
 	// Maximum number of TCP queries before we close the socket. Default is maxTCPQueries (unlimited if -1).
 	MaxTCPQueries int
+	// MaxUDPInFlight limits concurrent UDP requests. At capacity the server
+	// pauses reads, so the socket may drop datagrams. Zero means unlimited.
+	MaxUDPInFlight int
+	// MaxTCPConnections limits server-owned TCP and TLS connections.
+	// Excess connections are closed on accept. Zero means unlimited.
+	MaxTCPConnections int
+	// MaxTCPInFlightPerConn limits simultaneous requests on each TCP or TLS
+	// connection. Values above one enable pipelining and out-of-order replies
+	// (RFC 7766 §§6.2.1.1, 7). Zero and one process requests sequentially.
+	// With pipelining, each request gets its own writer. Close and Hijack
+	// stop new reads and wait for the other handlers. The first caller wins.
+	// MaxTCPQueries still limits the lifetime total for the connection.
+	// Connections without read deadlines are always served sequentially.
+	// In pipelined mode DecorateReader receives a wrapped net.Conn rather
+	// than the underlying *net.TCPConn or *tls.Conn.
+	MaxTCPInFlightPerConn int
 	// Whether to set the SO_REUSEPORT socket option, allowing multiple listeners to be bound to a single address.
 	// It is only supported on certain GOOSes and when using ListenAndServe.
 	ReusePort bool
@@ -284,7 +307,7 @@ func (srv *Server) isStarted() bool {
 	return started
 }
 
-func makeUDPBuffer(size int) func() any {
+func makeBuffer(size int) func() any {
 	return func() any {
 		m := make([]byte, size)
 		return &m
@@ -311,7 +334,7 @@ func (srv *Server) start() {
 		srv.Handler = DefaultServeMux
 	}
 
-	srv.udpPool.New = makeUDPBuffer(srv.UDPSize)
+	srv.udpPool.New = makeBuffer(srv.UDPSize)
 }
 
 // Keep this run's state until its handlers exit, even if ShutdownContext
@@ -566,6 +589,12 @@ func (srv *Server) serveTCP(l net.Listener) error {
 			_ = rw.Close()
 			return nil
 		}
+		// Count only server-owned connections (RFC 7766 §6.2.2).
+		if srv.MaxTCPConnections > 0 && len(srv.conns) >= srv.MaxTCPConnections {
+			srv.lock.Unlock()
+			_ = rw.Close()
+			continue
+		}
 		// Track the connection to allow unblocking reads on shutdown.
 		srv.conns[rw] = struct{}{}
 		srv.lock.Unlock()
@@ -601,8 +630,21 @@ func (srv *Server) serveUDP(l net.PacketConn) error {
 	defer wg.Wait()
 
 	rtimeout := srv.getReadTimeout()
+	var slots chan struct{}
+	if srv.MaxUDPInFlight > 0 {
+		slots = make(chan struct{}, srv.MaxUDPInFlight)
+	}
 	var tempDelay time.Duration
 	for srv.isStarted() {
+		// Reserve before reading. A decorated reader may already account
+		// for a full datagram and rely on a callback to release it.
+		if slots != nil {
+			select {
+			case slots <- struct{}{}:
+			case <-srv.shutdown:
+				return nil
+			}
+		}
 		var (
 			m    []byte
 			sPC  net.Addr
@@ -613,6 +655,9 @@ func (srv *Server) serveUDP(l net.PacketConn) error {
 			m, sUDP, err = reader.ReadUDP(lUDP, rtimeout)
 		} else {
 			m, sPC, err = readerPC.ReadPacketConn(l, rtimeout)
+		}
+		if slots != nil && (err != nil || len(m) < headerSize) {
+			<-slots
 		}
 		if err != nil {
 			if !srv.isStarted() {
@@ -636,21 +681,32 @@ func (srv *Server) serveUDP(l net.PacketConn) error {
 			continue
 		}
 		wg.Add(1)
-		go srv.serveUDPPacket(&wg, m, l, sUDP, sPC)
+		go srv.serveUDPPacket(&wg, slots, m, l, sUDP, sPC)
 	}
 
 	return nil
 }
 
-// Serve a new TCP connection.
-func (srv *Server) serveTCPConn(wg *sync.WaitGroup, rw net.Conn) {
-	w := &response{tsigProvider: srv.tsigProvider(), tcp: rw, server: srv, writeTimeout: srv.getWriteTimeout()}
+func (srv *Server) tcpResponse(rw net.Conn, p *tcpPipeline) *response {
+	w := &response{tsigProvider: srv.tsigProvider(), tcp: rw, server: srv, writeTimeout: srv.getWriteTimeout(), pipeline: p}
 	if srv.DecorateWriter != nil {
 		w.writer = srv.DecorateWriter(w)
 	} else {
 		w.writer = w
 	}
 
+	return w
+}
+
+// Serve a new TCP connection.
+func (srv *Server) serveTCPConn(wg *sync.WaitGroup, rw net.Conn) {
+	defer wg.Done()
+	// Hijack must be able to interrupt a pending read.
+	pipelined := srv.MaxTCPInFlightPerConn > 1 && rw.SetReadDeadline(time.Time{}) == nil
+	var w *response
+	if !pipelined {
+		w = srv.tcpResponse(rw, nil)
+	}
 	reader := Reader(defaultReader{srv})
 	if srv.DecorateReader != nil {
 		reader = srv.DecorateReader(reader)
@@ -668,6 +724,11 @@ func (srv *Server) serveTCPConn(wg *sync.WaitGroup, rw net.Conn) {
 		limit = maxTCPQueries
 	}
 
+	if pipelined {
+		srv.servePipeline(rw, reader, limit, timeout, idleTimeout)
+		return
+	}
+
 	for q := 0; (q < limit || limit == -1) && srv.isStarted(); q++ {
 		if w.writeTimeout > 0 {
 			// TLS also writes while reading: the handshake and key updates
@@ -680,7 +741,7 @@ func (srv *Server) serveTCPConn(wg *sync.WaitGroup, rw net.Conn) {
 			break
 		}
 		srv.serveDNS(m, w)
-		if w.hijacked || w.closed {
+		if w.hijacked || w.closed.Load() || w.cut.Load() {
 			break
 		}
 		// The first read uses the read timeout, the rest use the
@@ -692,7 +753,180 @@ func (srv *Server) serveTCPConn(wg *sync.WaitGroup, rw net.Conn) {
 		_ = w.Close()
 		srv.untrackConn(rw)
 	}
-	wg.Done()
+}
+
+// A pipeline has one reader and a handler for each query it has read. The
+// first Close or Hijack ends the reading and waits for the other handlers.
+type tcpPipeline struct {
+	net.Conn
+	srv          *Server
+	idle         time.Duration
+	writeTimeout time.Duration
+	writeMu      sync.Mutex
+	cut          atomic.Bool
+
+	mu       sync.Mutex
+	cond     *sync.Cond
+	handlers int
+	returned time.Time     // when a handler last returned
+	timeout  time.Duration // chosen by the reader
+	reading  bool
+	stopped  bool
+	owner    *response
+}
+
+// admit waits until another query may be read.
+func (p *tcpPipeline) admit(limit int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for p.handlers == limit && !p.stopped {
+		p.cond.Wait()
+	}
+	return !p.stopped
+}
+
+// Every frame read goes to a handler, since a reader may have accounted
+// for it. One that comes after stopRead can no longer be answered.
+func (p *tcpPipeline) start(w *response) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.handlers++
+	if p.stopped {
+		w.closed.Store(true)
+	}
+}
+
+func (p *tcpPipeline) release() {
+	p.mu.Lock()
+	p.handlers--
+	p.returned = time.Now()
+	p.cond.Broadcast()
+	p.mu.Unlock()
+}
+
+// Don't overwrite a cancellation racing the start of ReadTCP.
+func (p *tcpPipeline) SetReadDeadline(t time.Time) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped {
+		return net.ErrClosed
+	}
+	p.timeout = time.Until(t)
+	return p.Conn.SetReadDeadline(t)
+}
+
+// setReading reports whether the connection may still be read.
+func (p *tcpPipeline) setReading(reading bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reading = reading && !p.stopped
+	p.cond.Broadcast()
+	return !p.stopped
+}
+
+func (p *tcpPipeline) Read(b []byte) (int, error) {
+	for p.setReading(true) {
+		n, err := p.Conn.Read(b)
+		again := n == 0 && errors.Is(err, os.ErrDeadlineExceeded) && p.extend()
+		p.setReading(false)
+		if !again {
+			return n, err
+		}
+	}
+	return 0, net.ErrClosed
+}
+
+// extend restarts a read that timed out too early. The connection is idle
+// only once every query has been answered (RFC 7766 §3).
+func (p *tcpPipeline) extend() bool {
+	p.srv.lock.RLock()
+	defer p.srv.lock.RUnlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	since := p.returned
+	if p.handlers > 0 {
+		since = time.Now()
+	}
+	wait := time.Until(since.Add(p.timeout))
+	if wait <= 0 || !p.srv.started {
+		return false
+	}
+	p.armTLS(wait)
+	return p.Conn.SetReadDeadline(time.Now().Add(wait)) == nil
+}
+
+// TLS also writes while reading: the handshake and key updates (RFC 9846
+// §4.7.3). The last reply's deadline must not fail them. A reply still in
+// progress keeps its deadline and calls armTLS when it is done.
+func (p *tcpPipeline) armTLS(timeout time.Duration) {
+	if p.writeTimeout > 0 && p.writeMu.TryLock() {
+		_ = p.SetWriteDeadline(time.Now().Add(timeout).Add(p.writeTimeout))
+		p.writeMu.Unlock()
+	}
+}
+
+// stopRead interrupts the reader for good. Call it with mu held.
+func (p *tcpPipeline) stopRead() {
+	if !p.stopped {
+		p.stopped = true
+		_ = p.Conn.SetReadDeadline(aLongTimeAgo)
+		p.cond.Broadcast()
+	}
+}
+
+func (p *tcpPipeline) stop(w *response, hijack bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.owner != nil && p.owner != w {
+		// Two handlers waiting for one another would deadlock.
+		return false
+	}
+	p.owner = w
+	p.stopRead()
+	// Closing ends a pending read. Don't wait for ReadTCP itself: a reader
+	// may be waiting for this handler to return.
+	for p.handlers > 1 || hijack && p.reading {
+		p.cond.Wait()
+	}
+	return true
+}
+
+func (srv *Server) servePipeline(rw net.Conn, reader Reader, limit int, timeout, idle time.Duration) {
+	p := &tcpPipeline{Conn: rw, srv: srv, idle: idle, writeTimeout: srv.getWriteTimeout()}
+	p.cond = sync.NewCond(&p.mu)
+	for q := 0; q < limit || limit == -1; q++ {
+		if !p.admit(srv.MaxTCPInFlightPerConn) || !srv.isStarted() {
+			break
+		}
+		p.armTLS(timeout)
+		m, err := reader.ReadTCP(p, timeout)
+		if err != nil {
+			break
+		}
+
+		// Each query needs independent TSIG state, including concurrent
+		// transfers (RFC 9103 §§6.1–6.2).
+		w := srv.tcpResponse(rw, p)
+		p.start(w)
+		go func() {
+			defer p.release()
+			srv.serveDNS(m, w)
+		}()
+		timeout = idle
+	}
+
+	p.mu.Lock()
+	for p.handlers != 0 {
+		p.cond.Wait()
+	}
+	owner := p.owner
+	p.mu.Unlock()
+	if owner == nil {
+		_ = rw.Close()
+	}
+	if owner == nil || !owner.hijacked {
+		srv.untrackConn(rw)
+	}
 }
 
 func (srv *Server) untrackConn(rw net.Conn) {
@@ -702,7 +936,7 @@ func (srv *Server) untrackConn(rw net.Conn) {
 }
 
 // Serve a new UDP request.
-func (srv *Server) serveUDPPacket(wg *sync.WaitGroup, m []byte, u net.PacketConn, udpSession *SessionUDP, pcSession net.Addr) {
+func (srv *Server) serveUDPPacket(wg *sync.WaitGroup, slots chan struct{}, m []byte, u net.PacketConn, udpSession *SessionUDP, pcSession net.Addr) {
 	w := &response{tsigProvider: srv.tsigProvider(), udp: u, udpSession: udpSession, pcSession: pcSession}
 	if srv.DecorateWriter != nil {
 		w.writer = srv.DecorateWriter(w)
@@ -711,6 +945,9 @@ func (srv *Server) serveUDPPacket(wg *sync.WaitGroup, m []byte, u net.PacketConn
 	}
 
 	srv.serveDNS(m, w)
+	if slots != nil {
+		<-slots
+	}
 	wg.Done()
 }
 
@@ -875,11 +1112,52 @@ func (srv *Server) setReadDeadline(conn interface{ SetReadDeadline(time.Time) er
 	}
 }
 
+// Only intermediate reads use scratch space. The returned frame always
+// belongs to the reader, including when a decorator retains it.
+type tcpReadStage struct {
+	size int
+	pool sync.Pool
+}
+
+func newTCPReadStage(size int) *tcpReadStage {
+	return &tcpReadStage{size: size, pool: sync.Pool{New: makeBuffer(size)}}
+}
+
+var tcpReadStages = [...]*tcpReadStage{
+	newTCPReadStage(MinMsgSize), newTCPReadStage(4096), newTCPReadStage(16384),
+}
+
+// Grow through at most three scratch buffers under the same deadline.
+// Small frames go straight into an exact-sized allocation.
+func readTCPBody(conn net.Conn, length int, prefix []byte, stages []*tcpReadStage) ([]byte, error) {
+	var buf []byte
+	if len(stages) > 0 && length > stages[0].size {
+		pool := &stages[0].pool
+		scratch := pool.Get().(*[]byte)
+		defer pool.Put(scratch)
+		buf = *scratch
+	} else {
+		buf = make([]byte, length)
+	}
+
+	off := copy(buf, prefix)
+	if _, err := io.ReadFull(conn, buf[off:]); err != nil {
+		if off != 0 && err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	if len(buf) == length {
+		return buf, nil
+	}
+	return readTCPBody(conn, length, buf, stages[1:])
+}
+
 func (srv *Server) readTCP(conn net.Conn, timeout time.Duration) ([]byte, error) {
 	srv.setReadDeadline(conn, timeout)
 
-	var length uint16
-	if err := binary.Read(conn, binary.BigEndian, &length); err != nil {
+	length, err := readTCPSize(conn)
+	if err != nil {
 		return nil, err
 	}
 
@@ -889,12 +1167,7 @@ func (srv *Server) readTCP(conn net.Conn, timeout time.Duration) ([]byte, error)
 		return nil, ErrShortRead
 	}
 
-	m := make([]byte, length)
-	if _, err := io.ReadFull(conn, m); err != nil {
-		return nil, err
-	}
-
-	return m, nil
+	return readTCPBody(conn, length, nil, tcpReadStages[:])
 }
 
 func (srv *Server) readUDP(conn *net.UDPConn, timeout time.Duration) ([]byte, *SessionUDP, error) {
@@ -921,9 +1194,13 @@ func (srv *Server) readPacketConn(conn net.PacketConn, timeout time.Duration) ([
 	return m[:min(n, len(m))], addr, nil
 }
 
+// Leave room for the TCP length and PackBuffer's extra byte. Larger
+// messages fall back to PackBuffer's own allocation.
+var replyPool = sync.Pool{New: makeBuffer(2 + MinMsgSize + 1)}
+
 // WriteMsg implements the ResponseWriter.WriteMsg method.
 func (w *response) WriteMsg(m *Msg) (err error) {
-	if w.closed {
+	if w.closed.Load() {
 		return &Error{err: "WriteMsg called after Close"}
 	}
 
@@ -938,17 +1215,33 @@ func (w *response) WriteMsg(m *Msg) (err error) {
 			return err
 		}
 	}
-	data, err = m.Pack()
+	if w.writer != w {
+		// A decorator may still hold the slice after Write.
+		if data, err = m.Pack(); err == nil {
+			_, err = w.writer.Write(data)
+		}
+		return err
+	}
+	buf := replyPool.Get().(*[]byte)
+	defer replyPool.Put(buf)
+	frame := *buf
+	clear(frame)
+	data, err = m.PackBuffer(frame[2:])
 	if err != nil {
 		return err
 	}
-	_, err = w.writer.Write(data)
+	if w.tcp != nil && &data[0] == &frame[2] {
+		// The message already has space for its length.
+		_, err = w.writeTCP(frame[:2+len(data)])
+	} else {
+		_, err = w.writer.Write(data)
+	}
 	return err
 }
 
 // Write implements the ResponseWriter.Write method.
 func (w *response) Write(m []byte) (int, error) {
-	if w.closed {
+	if w.closed.Load() {
 		return 0, &Error{err: "Write called after Close"}
 	}
 
@@ -964,16 +1257,45 @@ func (w *response) Write(m []byte) (int, error) {
 		}
 
 		msg := make([]byte, 2+len(m))
-		binary.BigEndian.PutUint16(msg, uint16(len(m)))
 		copy(msg[2:], m)
-		if w.writeTimeout > 0 {
-			// Not every net.Conn supports deadlines. Reply regardless.
-			_ = w.tcp.SetWriteDeadline(time.Now().Add(w.writeTimeout))
-		}
-		return w.tcp.Write(msg)
+		return w.writeTCP(msg)
 	default:
 		panic("dns: internal error: udp and tcp both nil")
 	}
+}
+
+// RFC 7766 §8. Write the length and payload together. The deadline
+// belongs to this frame, even when other handlers finish concurrently.
+func (w *response) writeTCP(frame []byte) (int, error) {
+	binary.BigEndian.PutUint16(frame, uint16(len(frame)-2))
+	p, cut := w.pipeline, &w.cut
+	if p != nil {
+		cut = &p.cut
+		p.writeMu.Lock()
+		defer func() {
+			p.writeMu.Unlock()
+			p.armTLS(p.idle)
+		}()
+	}
+	if cut.Load() {
+		return 0, net.ErrClosed
+	}
+	if w.writeTimeout > 0 {
+		// Not every net.Conn supports deadlines. Reply regardless.
+		_ = w.tcp.SetWriteDeadline(time.Now().Add(w.writeTimeout))
+	}
+	n, err := w.tcp.Write(frame)
+	if err != nil {
+		// The peer may have part of the frame and would read the next
+		// reply as the rest of it (RFC 1035 §4.2.2).
+		cut.Store(true)
+		if p != nil {
+			p.mu.Lock()
+			p.stopRead()
+			p.mu.Unlock()
+		}
+	}
+	return n, err
 }
 
 // LocalAddr implements the ResponseWriter.LocalAddr method.
@@ -1010,18 +1332,28 @@ func (w *response) TsigTimersOnly(b bool) { w.tsigTimersOnly = b }
 
 // Hijack implements the ResponseWriter.Hijack method.
 func (w *response) Hijack() {
+	if w.pipeline != nil && !w.pipeline.stop(w, true) {
+		w.closed.Store(true)
+		return
+	}
 	if w.server != nil {
 		w.server.untrackConn(w.tcp)
+	}
+	if w.pipeline != nil {
+		// Clear only the read cancellation. Transfer.Out may be writing.
+		_ = w.tcp.SetReadDeadline(time.Time{})
 	}
 	w.hijacked = true
 }
 
 // Close implements the ResponseWriter.Close method
 func (w *response) Close() error {
-	if w.closed {
+	if w.pipeline != nil && !w.pipeline.stop(w, false) {
+		return net.ErrClosed
+	}
+	if w.closed.Swap(true) {
 		return &Error{err: "connection already closed"}
 	}
-	w.closed = true
 
 	switch {
 	case w.udp != nil:

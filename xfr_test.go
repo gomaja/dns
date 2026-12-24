@@ -501,7 +501,7 @@ func TestTransferOutAbandonedProducer(t *testing.T) {
 		func() {
 			ch, errCh := make(chan *Envelope), make(chan error, 1)
 			go func() {
-				errCh <- new(Transfer).Out(&response{closed: true}, new(Msg).SetAxfr("miek.nl."), ch)
+				errCh <- new(Transfer).Out(closedResponse(), new(Msg).SetAxfr("miek.nl."), ch)
 			}()
 			for range 50 {
 				select {

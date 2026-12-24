@@ -62,7 +62,9 @@ func (r *PrivateRR) pack(msg []byte, off int, compression compressionMap, compre
 }
 
 func (r *PrivateRR) unpack(msg []byte, off int) (int, error) {
-	off1, err := r.Data.Unpack(msg[off:])
+	// A user-defined decoder may keep its input after the server or
+	// Transfer.ReadMsg has reused the wire buffer.
+	off1, err := r.Data.Unpack(cloneSlice(msg[off:]))
 	off += off1
 	return off, err
 }
