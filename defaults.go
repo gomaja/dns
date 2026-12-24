@@ -137,11 +137,11 @@ func (dns *Msg) SetEdns0(udpsize uint16, do bool) *Msg {
 	return dns
 }
 
-// checkRequest applies the wire constraints that the general-purpose
+// checkSections applies the wire constraints that the general-purpose
 // Unpack, IsTsig and IsEdns0 methods intentionally leave to their callers.
-func (dns *Msg) checkRequest(dh Header) error {
+func (dns *Msg) checkSections(dh Header) error {
 	// RFC 1035 §§4.1.1–4.1.2. A header alone can be useful in a reply,
-	// but every section advertised by a request must actually be present.
+	// but requests and transfers must contain every advertised section.
 	if len(dns.Question) != int(dh.Qdcount) || len(dns.Answer) != int(dh.Ancount) ||
 		len(dns.Ns) != int(dh.Nscount) || len(dns.Extra) != int(dh.Arcount) {
 		return ErrShortRead
