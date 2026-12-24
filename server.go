@@ -77,6 +77,8 @@ type response struct {
 	tsigProvider   TsigProvider
 	udp            net.PacketConn // i/o connection if UDP was used
 	tcp            net.Conn       // i/o connection if TCP was used
+	server         *Server        // tracks the TCP connection until Close or Hijack
+	writeTimeout   time.Duration  // fixed before handing the writer to the handler
 	udpSession     *SessionUDP    // oob data to get egress interface right
 	pcSession      net.Addr       // address to use when writing to a generic net.PacketConn
 	writer         Writer         // writer to output the raw DNS bits
@@ -223,7 +225,9 @@ type Server struct {
 	EDNS0UDPSize uint16
 	// The net.Conn.SetReadTimeout value for new connections, defaults to 2 * time.Second.
 	ReadTimeout time.Duration
-	// The net.Conn.SetWriteTimeout value for new connections, defaults to 2 * time.Second.
+	// Timeout for each TCP or TLS response write, defaulting to 2 seconds.
+	// A negative value disables the write deadline. UDP responses share a
+	// socket and have no per-response write deadline.
 	WriteTimeout time.Duration
 	// TCP idle timeout for multiple queries, if nil, defaults to 8 * time.Second (RFC 7766 §6.2.3).
 	IdleTimeout func() time.Duration
@@ -255,8 +259,9 @@ type Server struct {
 
 	// Shutdown handling
 	lock     sync.RWMutex
-	started  bool
-	shutdown chan struct{}
+	started  bool          // accepting requests
+	shutdown chan struct{} // closed when shutdown starts
+	done     chan struct{} // non-nil until serving and all handlers have finished
 	conns    map[net.Conn]struct{}
 
 	// A pool for UDP message buffers.
@@ -287,8 +292,11 @@ func makeUDPBuffer(size int) func() any {
 	}
 }
 
-func (srv *Server) init() {
+// start is called under srv.lock once a listener is available.
+func (srv *Server) start() {
+	srv.started = true
 	srv.shutdown = make(chan struct{})
+	srv.done = make(chan struct{})
 	srv.conns = make(map[net.Conn]struct{})
 
 	if srv.UDPSize == 0 {
@@ -307,6 +315,16 @@ func (srv *Server) init() {
 	srv.udpPool.New = makeUDPBuffer(srv.UDPSize)
 }
 
+// Keep this run's state until its handlers exit, even if ShutdownContext
+// has already returned. A failed activation must also release this state.
+func (srv *Server) finish() {
+	srv.lock.Lock()
+	srv.started = false
+	close(srv.done)
+	srv.done = nil
+	srv.lock.Unlock()
+}
+
 func unlockOnce(l sync.Locker) func() {
 	var once sync.Once
 	return func() { once.Do(l.Unlock) }
@@ -318,7 +336,7 @@ func (srv *Server) ListenAndServe() error {
 	srv.lock.Lock()
 	defer unlock()
 
-	if srv.started {
+	if srv.done != nil {
 		return &Error{err: "server already started"}
 	}
 
@@ -327,8 +345,6 @@ func (srv *Server) ListenAndServe() error {
 		addr = ":domain"
 	}
 
-	srv.init()
-
 	switch srv.Net {
 	case "tcp", "tcp4", "tcp6":
 		l, err := listenTCP(srv.Net, addr, srv.ReusePort, srv.ReuseAddr)
@@ -336,7 +352,7 @@ func (srv *Server) ListenAndServe() error {
 			return err
 		}
 		srv.Listener = l
-		srv.started = true
+		srv.start()
 		unlock()
 		return srv.serveTCP(l)
 	case "tcp-tls", "tcp4-tls", "tcp6-tls":
@@ -350,7 +366,7 @@ func (srv *Server) ListenAndServe() error {
 		}
 		l = tls.NewListener(l, srv.TLSConfig)
 		srv.Listener = l
-		srv.started = true
+		srv.start()
 		unlock()
 		return srv.serveTCP(l)
 	case "udp", "udp4", "udp6":
@@ -364,7 +380,7 @@ func (srv *Server) ListenAndServe() error {
 			return e
 		}
 		srv.PacketConn = l
-		srv.started = true
+		srv.start()
 		unlock()
 		return srv.serveUDP(u)
 	}
@@ -378,11 +394,9 @@ func (srv *Server) ActivateAndServe() error {
 	srv.lock.Lock()
 	defer unlock()
 
-	if srv.started {
+	if srv.done != nil {
 		return &Error{err: "server already started"}
 	}
-
-	srv.init()
 
 	if srv.PacketConn != nil {
 		// Check PacketConn interface's type is valid and value
@@ -392,12 +406,12 @@ func (srv *Server) ActivateAndServe() error {
 				return e
 			}
 		}
-		srv.started = true
+		srv.start()
 		unlock()
 		return srv.serveUDP(srv.PacketConn)
 	}
 	if srv.Listener != nil {
-		srv.started = true
+		srv.start()
 		unlock()
 		return srv.serveTCP(srv.Listener)
 	}
@@ -413,8 +427,8 @@ func (srv *Server) Shutdown() error {
 // ShutdownContext shuts down a server. After a call to ShutdownContext,
 // ListenAndServe and ActivateAndServe will return.
 //
-// A context.Context may be passed to limit how long to wait for connections
-// to terminate.
+// If ctx expires before the handlers finish, ShutdownContext closes the
+// remaining server-owned connections and returns ctx.Err().
 func (srv *Server) ShutdownContext(ctx context.Context) error {
 	srv.lock.Lock()
 	if !srv.started {
@@ -423,20 +437,25 @@ func (srv *Server) ShutdownContext(ctx context.Context) error {
 	}
 
 	srv.started = false
-
-	if srv.PacketConn != nil {
-		srv.PacketConn.SetReadDeadline(aLongTimeAgo) // Unblock reads
-	}
-
-	if srv.Listener != nil {
-		srv.Listener.Close()
-	}
-
-	for rw := range srv.conns {
-		rw.SetReadDeadline(aLongTimeAgo) // Unblock reads
-	}
-
+	close(srv.shutdown)
+	done, pc, listener := srv.done, srv.PacketConn, srv.Listener
+	conns := srv.conns
 	srv.lock.Unlock()
+
+	if pc != nil {
+		_ = pc.SetReadDeadline(aLongTimeAgo)
+	}
+
+	if listener != nil {
+		_ = listener.Close()
+	}
+
+	// Let in-flight handlers finish writing during graceful shutdown.
+	srv.lock.RLock()
+	for rw := range conns {
+		_ = rw.SetReadDeadline(aLongTimeAgo)
+	}
+	srv.lock.RUnlock()
 
 	if testShutdownNotify != nil {
 		testShutdownNotify.Broadcast()
@@ -444,13 +463,34 @@ func (srv *Server) ShutdownContext(ctx context.Context) error {
 
 	var ctxErr error
 	select {
-	case <-srv.shutdown:
+	case <-done:
 	case <-ctx.Done():
 		ctxErr = ctx.Err()
+		// A handler may have hijacked its connection while we waited.
+		srv.lock.RLock()
+		remaining := make([]net.Conn, 0, len(conns))
+		for rw := range conns {
+			remaining = append(remaining, rw)
+		}
+		srv.lock.RUnlock()
+
+		// Interrupt all blocked I/O before any potentially blocking Close.
+		for _, rw := range remaining {
+			_ = rw.SetDeadline(aLongTimeAgo)
+		}
+		for _, rw := range remaining {
+			// During graceful shutdown tls.Conn.Close can extend the write
+			// deadline to send close_notify (RFC 9846 §6.1). Once the
+			// context expires, abort the transport to bound that wait.
+			if c, ok := rw.(*tls.Conn); ok {
+				rw = c.NetConn()
+			}
+			go func(rw net.Conn) { _ = rw.Close() }(rw) // a wrapper can hide a tls.Conn
+		}
 	}
 
-	if srv.PacketConn != nil {
-		srv.PacketConn.Close()
+	if pc != nil {
+		_ = pc.Close()
 	}
 
 	return ctxErr
@@ -466,32 +506,67 @@ func (srv *Server) getReadTimeout() time.Duration {
 	return dnsTimeout
 }
 
+func (srv *Server) getWriteTimeout() time.Duration {
+	if srv.WriteTimeout != 0 {
+		return srv.WriteTimeout
+	}
+	return dnsTimeout
+}
+
+func temporaryError(err error) bool {
+	e, ok := err.(interface {
+		Timeout() bool
+		Temporary() bool
+	})
+	return ok && e.Temporary()
+}
+
+// backoff follows net/http's accept retry schedule, interruptible by Shutdown.
+func (srv *Server) backoff(delay time.Duration) time.Duration {
+	if delay == 0 {
+		delay = 5 * time.Millisecond
+	} else {
+		delay = min(2*delay, time.Second)
+	}
+	select {
+	case <-time.After(delay):
+	case <-srv.shutdown:
+	}
+	return delay
+}
+
 // serveTCP starts a TCP listener for the server.
 func (srv *Server) serveTCP(l net.Listener) error {
-	defer l.Close()
+	defer srv.finish()
+	defer func() { _ = l.Close() }()
 
 	if srv.NotifyStartedFunc != nil {
 		srv.NotifyStartedFunc()
 	}
 
 	var wg sync.WaitGroup
-	defer func() {
-		wg.Wait()
-		close(srv.shutdown)
-	}()
+	defer wg.Wait()
 
+	var tempDelay time.Duration
 	for srv.isStarted() {
 		rw, err := l.Accept()
 		if err != nil {
 			if !srv.isStarted() {
 				return nil
 			}
-			if neterr, ok := err.(net.Error); ok && neterr.Temporary() {
-				continue
+			if !temporaryError(err) && !retryableSocketError(err) {
+				return err
 			}
-			return err
+			tempDelay = srv.backoff(tempDelay)
+			continue
 		}
+		tempDelay = 0
 		srv.lock.Lock()
+		if !srv.started {
+			srv.lock.Unlock()
+			_ = rw.Close()
+			return nil
+		}
 		// Track the connection to allow unblocking reads on shutdown.
 		srv.conns[rw] = struct{}{}
 		srv.lock.Unlock()
@@ -504,7 +579,9 @@ func (srv *Server) serveTCP(l net.Listener) error {
 
 // serveUDP starts a UDP listener for the server.
 func (srv *Server) serveUDP(l net.PacketConn) error {
-	defer l.Close()
+	// Reader validation can fail after ActivateAndServe marks us started.
+	defer srv.finish()
+	defer func() { _ = l.Close() }()
 
 	reader := Reader(defaultReader{srv})
 	if srv.DecorateReader != nil {
@@ -522,13 +599,10 @@ func (srv *Server) serveUDP(l net.PacketConn) error {
 	}
 
 	var wg sync.WaitGroup
-	defer func() {
-		wg.Wait()
-		close(srv.shutdown)
-	}()
+	defer wg.Wait()
 
 	rtimeout := srv.getReadTimeout()
-	// deadline is not used here
+	var tempDelay time.Duration
 	for srv.isStarted() {
 		var (
 			m    []byte
@@ -545,11 +619,18 @@ func (srv *Server) serveUDP(l net.PacketConn) error {
 			if !srv.isStarted() {
 				return nil
 			}
-			if netErr, ok := err.(net.Error); ok && netErr.Temporary() {
+			// An idle poll or a datagram skipped by the reader is no failure.
+			if temporaryError(err) {
+				tempDelay = 0
 				continue
 			}
-			return err
+			if !retryableSocketError(err) {
+				return err
+			}
+			tempDelay = srv.backoff(tempDelay)
+			continue
 		}
+		tempDelay = 0
 		if len(m) < headerSize {
 			srv.MsgInvalidFunc(m, ErrShortRead)
 			srv.putUDPBuffer(m)
@@ -564,7 +645,7 @@ func (srv *Server) serveUDP(l net.PacketConn) error {
 
 // Serve a new TCP connection.
 func (srv *Server) serveTCPConn(wg *sync.WaitGroup, rw net.Conn) {
-	w := &response{tsigProvider: srv.tsigProvider(), tcp: rw}
+	w := &response{tsigProvider: srv.tsigProvider(), tcp: rw, server: srv, writeTimeout: srv.getWriteTimeout()}
 	if srv.DecorateWriter != nil {
 		w.writer = srv.DecorateWriter(w)
 	} else {
@@ -589,17 +670,19 @@ func (srv *Server) serveTCPConn(wg *sync.WaitGroup, rw net.Conn) {
 	}
 
 	for q := 0; (q < limit || limit == -1) && srv.isStarted(); q++ {
+		if w.writeTimeout > 0 {
+			// TLS also writes while reading: the handshake and key updates
+			// (RFC 9846 §4.7.3). The last reply's deadline must not fail them.
+			_ = rw.SetWriteDeadline(time.Now().Add(timeout).Add(w.writeTimeout))
+		}
 		m, err := reader.ReadTCP(w.tcp, timeout)
 		if err != nil {
 			// TODO(tmthrgd): handle error
 			break
 		}
 		srv.serveDNS(m, w)
-		if w.closed {
-			break // Close() was called
-		}
-		if w.hijacked {
-			break // client will call Close() themselves
+		if w.hijacked || w.closed {
+			break
 		}
 		// The first read uses the read timeout, the rest use the
 		// idle timeout.
@@ -607,14 +690,16 @@ func (srv *Server) serveTCPConn(wg *sync.WaitGroup, rw net.Conn) {
 	}
 
 	if !w.hijacked {
-		w.Close()
+		_ = w.Close()
+		srv.untrackConn(rw)
 	}
-
-	srv.lock.Lock()
-	delete(srv.conns, w.tcp)
-	srv.lock.Unlock()
-
 	wg.Done()
+}
+
+func (srv *Server) untrackConn(rw net.Conn) {
+	srv.lock.Lock()
+	delete(srv.conns, rw)
+	srv.lock.Unlock()
 }
 
 // Serve a new UDP request.
@@ -784,16 +869,17 @@ func (srv *Server) reject(w *response, req *Msg, opt *OPT, rcode int) {
 	_ = w.WriteMsg(reply)
 }
 
-func (srv *Server) readTCP(conn net.Conn, timeout time.Duration) ([]byte, error) {
-	// If we race with ShutdownContext, the read deadline may
-	// have been set in the distant past to unblock the read
-	// below. We must not override it, otherwise we may block
-	// ShutdownContext.
+func (srv *Server) setReadDeadline(conn interface{ SetReadDeadline(time.Time) error }, timeout time.Duration) {
 	srv.lock.RLock()
+	defer srv.lock.RUnlock() // finish needs the lock if a nil conn panics
+	// Must not override the past deadline set by ShutdownContext.
 	if srv.started {
-		conn.SetReadDeadline(time.Now().Add(timeout))
+		_ = conn.SetReadDeadline(time.Now().Add(timeout))
 	}
-	srv.lock.RUnlock()
+}
+
+func (srv *Server) readTCP(conn net.Conn, timeout time.Duration) ([]byte, error) {
+	srv.setReadDeadline(conn, timeout)
 
 	var length uint16
 	if err := binary.Read(conn, binary.BigEndian, &length); err != nil {
@@ -815,12 +901,7 @@ func (srv *Server) readTCP(conn net.Conn, timeout time.Duration) ([]byte, error)
 }
 
 func (srv *Server) readUDP(conn *net.UDPConn, timeout time.Duration) ([]byte, *SessionUDP, error) {
-	srv.lock.RLock()
-	if srv.started {
-		// See the comment in readTCP above.
-		conn.SetReadDeadline(time.Now().Add(timeout))
-	}
-	srv.lock.RUnlock()
+	srv.setReadDeadline(conn, timeout)
 
 	m := *srv.udpPool.Get().(*[]byte)
 	n, s, err := ReadFromSessionUDP(conn, m)
@@ -832,12 +913,7 @@ func (srv *Server) readUDP(conn *net.UDPConn, timeout time.Duration) ([]byte, *S
 }
 
 func (srv *Server) readPacketConn(conn net.PacketConn, timeout time.Duration) ([]byte, net.Addr, error) {
-	srv.lock.RLock()
-	if srv.started {
-		// See the comment in readTCP above.
-		conn.SetReadDeadline(time.Now().Add(timeout))
-	}
-	srv.lock.RUnlock()
+	srv.setReadDeadline(conn, timeout)
 
 	m := *srv.udpPool.Get().(*[]byte)
 	n, addr, err := conn.ReadFrom(m)
@@ -893,6 +969,10 @@ func (w *response) Write(m []byte) (int, error) {
 		msg := make([]byte, 2+len(m))
 		binary.BigEndian.PutUint16(msg, uint16(len(m)))
 		copy(msg[2:], m)
+		if w.writeTimeout > 0 {
+			// Not every net.Conn supports deadlines. Reply regardless.
+			_ = w.tcp.SetWriteDeadline(time.Now().Add(w.writeTimeout))
+		}
 		return w.tcp.Write(msg)
 	default:
 		panic("dns: internal error: udp and tcp both nil")
@@ -932,7 +1012,12 @@ func (w *response) TsigStatus() error { return w.tsigStatus }
 func (w *response) TsigTimersOnly(b bool) { w.tsigTimersOnly = b }
 
 // Hijack implements the ResponseWriter.Hijack method.
-func (w *response) Hijack() { w.hijacked = true }
+func (w *response) Hijack() {
+	if w.server != nil {
+		w.server.untrackConn(w.tcp)
+	}
+	w.hijacked = true
+}
 
 // Close implements the ResponseWriter.Close method
 func (w *response) Close() error {
