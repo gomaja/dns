@@ -2,32 +2,22 @@ package dns
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 )
 
-// Parse the $GENERATE statement as used in BIND9 zones.
-// See http://www.zytrax.com/books/dns/ch8/generate.html for instance.
-// We are called after '$GENERATE '. After which we expect:
-// * the range (12-24/2)
-// * lhs (ownername)
-// * [[ttl][class]]
-// * type
-// * rhs (rdata)
-// But we are lazy here, only the range is parsed *all* occurrences
-// of $ after that are interpreted.
+// BIND 9 ARM §3.5.6, $GENERATE. Parse start-stop[/step] up front,
+// then substitute the iterator in the rest of the line on demand.
 func (zp *ZoneParser) generate(l lex) (RR, bool) {
 	token := l.token
-	step := int64(1)
+	step := uint64(1)
 	if i := strings.IndexByte(token, '/'); i >= 0 {
-		if i+1 == len(token) {
-			return zp.setParseError("bad step in $GENERATE range", l)
-		}
-
-		s, err := strconv.ParseInt(token[i+1:], 10, 64)
-		if err != nil || s <= 0 {
+		s, err := strconv.ParseUint(token[i+1:], 10, 31)
+		if err != nil || s == 0 {
 			return zp.setParseError("bad step in $GENERATE range", l)
 		}
 
@@ -40,18 +30,20 @@ func (zp *ZoneParser) generate(l lex) (RR, bool) {
 		return zp.setParseError("bad start-stop in $GENERATE range", l)
 	}
 
-	start, err := strconv.ParseInt(startStr, 10, 64)
+	start, err := strconv.ParseUint(startStr, 10, 31)
 	if err != nil {
 		return zp.setParseError("bad start in $GENERATE range", l)
 	}
 
-	end, err := strconv.ParseInt(endStr, 10, 64)
-	if err != nil {
+	end, err := strconv.ParseUint(endStr, 10, 31)
+	if errors.Is(err, strconv.ErrSyntax) {
 		return zp.setParseError("bad stop in $GENERATE range", l)
 	}
-	if end < 0 || start < 0 || end < start || (end-start)/step > 65535 {
+	if err != nil || end < start || (end-start)/step > 65535 {
 		return zp.setParseError("bad range in $GENERATE range", l)
 	}
+	// Check offsets against the last value that will actually be emitted.
+	end -= (end - start) % step
 
 	// _BLANK
 	l, ok = zp.c.Next()
@@ -59,8 +51,7 @@ func (zp *ZoneParser) generate(l lex) (RR, bool) {
 		return zp.setParseError("garbage after $GENERATE range", l)
 	}
 
-	// Create a complete new string, which we then parse again.
-	var s string
+	var s strings.Builder
 	for l, ok := zp.c.Next(); ok; l, ok = zp.c.Next() {
 		if l.err {
 			return zp.setParseError("bad data in $GENERATE directive", l)
@@ -69,25 +60,35 @@ func (zp *ZoneParser) generate(l lex) (RR, bool) {
 			break
 		}
 
-		s += l.token
+		s.WriteString(l.token)
+	}
+	if zp.c.Err() != nil {
+		return nil, false
+	}
+	if s.Len() == 0 {
+		return zp.setParseError("missing $GENERATE template", l)
 	}
 
 	r := &generateReader{
-		s: s,
+		s: s.String(),
 
-		cur:   start,
-		start: start,
-		end:   end,
-		step:  step,
+		cur:   int64(start),
+		start: int64(start),
+		end:   int64(end),
+		step:  int64(step),
 
 		file: zp.file,
-		lex:  &l,
+		lex:  l,
 	}
 	zp.sub = NewZoneParser(r, zp.origin, zp.file)
 	zp.sub.includeDepth, zp.sub.includeAllowed = zp.includeDepth, zp.includeAllowed
-	zp.sub.generateDisallowed = true
-	zp.sub.SetDefaultTTL(defaultTtl)
-	return zp.subNext()
+	zp.sub.SetIncludeFS(zp.fsys)
+	zp.sub.generated = true
+	zp.sub.defttl = zp.defttl
+	if zp.sub.defttl == nil {
+		zp.sub.SetDefaultTTL(defaultTtl)
+	}
+	return nil, false
 }
 
 type generateReader struct {
@@ -101,18 +102,16 @@ type generateReader struct {
 
 	mod bytes.Buffer
 
-	escape bool
-
 	eof bool
 
 	file string
-	lex  *lex
+	lex  lex
 }
 
 func (r *generateReader) parseError(msg string, end int) *ParseError {
 	r.eof = true // Make errors sticky.
 
-	l := *r.lex
+	l := r.lex
 	l.token = r.s[r.si-1 : end]
 	l.column += r.si // l.column starts one zBLANK before r.s
 
@@ -120,10 +119,14 @@ func (r *generateReader) parseError(msg string, end int) *ParseError {
 }
 
 func (r *generateReader) Read(p []byte) (int, error) {
-	// NewZLexer, through NewZoneParser, should use ReadByte and
-	// not end up here.
-
-	panic("not implemented")
+	for i := range p {
+		b, err := r.ReadByte()
+		if err != nil {
+			return i, err
+		}
+		p[i] = b
+	}
+	return len(p), nil
 }
 
 func (r *generateReader) ReadByte() (byte, error) {
@@ -136,9 +139,10 @@ func (r *generateReader) ReadByte() (byte, error) {
 
 	if r.si >= len(r.s) {
 		r.si = 0
-		r.cur += r.step
-
-		r.eof = r.cur > r.end || r.cur < 0
+		r.eof = r.step > r.end-r.cur
+		if !r.eof {
+			r.cur += r.step
+		}
 		return '\n', nil
 	}
 
@@ -147,19 +151,18 @@ func (r *generateReader) ReadByte() (byte, error) {
 
 	switch r.s[si] {
 	case '\\':
-		if r.escape {
-			r.escape = false
-			return '\\', nil
+		// Only \$ belongs to $GENERATE. Leave other escapes for the
+		// zone lexer (RFC 1035 §5.1).
+		if r.si < len(r.s) {
+			r.si++
+			if r.s[si+1] == '$' {
+				return '$', nil
+			}
+			r.mod.WriteString(r.s[si:r.si])
+			return r.mod.ReadByte()
 		}
-
-		r.escape = true
-		return r.ReadByte()
+		return '\\', nil
 	case '$':
-		if r.escape {
-			r.escape = false
-			return '$', nil
-		}
-
 		mod := "%d"
 
 		if si >= len(r.s)-1 {
@@ -188,7 +191,7 @@ func (r *generateReader) ReadByte() (byte, error) {
 			if errMsg != "" {
 				return 0, r.parseError(errMsg, si+3+sep)
 			}
-			if r.start+offset < 0 || r.end+offset > 1<<31-1 {
+			if offset < -r.start || offset > math.MaxInt32-r.end {
 				return 0, r.parseError("bad offset in $GENERATE", si+3+sep)
 			}
 
@@ -198,11 +201,6 @@ func (r *generateReader) ReadByte() (byte, error) {
 		fmt.Fprintf(&r.mod, mod, r.cur+offset)
 		return r.mod.ReadByte()
 	default:
-		if r.escape { // Pretty useless here
-			r.escape = false
-			return r.ReadByte()
-		}
-
 		return r.s[si], nil
 	}
 }

@@ -144,12 +144,16 @@ func TestCrashNSEC3(t *testing.T) {
 	}
 }
 
-// TestNewRRCommentLengthCrasherString test inputs to NewRR that generated crashes.
+// TestNewRRCommentLengthCrasherString tests inputs to NewRR with very long
+// comments that previously caused crashes or fixed comment-buffer errors.
 func TestNewRRCommentLengthCrasherString(t *testing.T) {
+	want, wantErr := NewRR(" HINFO ; short")
+	if wantErr != nil {
+		t.Fatalf("unexpected baseline error: %v", wantErr)
+	}
 	tests := []struct {
 		name string
 		in   string
-		err  string
 	}{
 
 		{
@@ -251,18 +255,17 @@ func TestNewRRCommentLengthCrasherString(t *testing.T) {
 				"y8jib_FaV_C_e \t \td\"\"" +
 				" ^Dy_0  \t\t \t ;;;;;;;" +
 				";;;;;;;;;;;",
-			`dns: bad HINFO Fields: "comment length insufficient for parsing" at line: 1:1951`,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := NewRR(tc.in)
-			if err == nil {
-				t.Errorf("Expecting error for crasher line %s", tc.in)
+			rr, err := NewRR(tc.in)
+			if err != nil {
+				t.Fatalf("unexpected error for long comment line: %v", err)
 			}
-			if tc.err != err.Error() {
-				t.Errorf("Expecting error %s, got %s", tc.err, err.Error())
+			if rr == nil || rr.String() != want.String() {
+				t.Fatalf("got %v, want %v", rr, want)
 			}
 		})
 	}

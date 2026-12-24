@@ -218,11 +218,16 @@ func TestCrasherString(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.in, func(t *testing.T) {
-			_, err := NewRR(tc.in)
-			if err == nil {
-				t.Errorf("Expecting error for crasher line %s", tc.in)
+			if rr, err := NewRR(tc.in); rr != nil || err == nil || !strings.Contains(err.Error(), "$GENERATE directive not allowed") {
+				t.Errorf("NewRR should reject $GENERATE before expansion, got %v, %v", rr, err)
 			}
-			if !strings.Contains(err.Error(), tc.err) {
+
+			// Exercise the original crashers with expansion enabled.
+			z := NewZoneParser(strings.NewReader(tc.in+"\n"), ".", "")
+			if rr, ok := z.Next(); ok {
+				t.Fatalf("unexpected record for crasher line %s: %v", tc.in, rr)
+			}
+			if err := z.Err(); err == nil || !strings.Contains(err.Error(), tc.err) {
 				t.Errorf("Expecting error %s, got %s", tc.err, err.Error())
 			}
 		})

@@ -107,7 +107,8 @@ type ttlState struct {
 //
 // The class defaults to IN, TTL defaults to 3600, and
 // origin for resolving relative domain names defaults to the DNS root (.).
-// Full zone file syntax is supported, including directives like $TTL and $ORIGIN.
+// $TTL, $ORIGIN and $INCLUDE are supported. $INCLUDE can read local files.
+// Use [NewZoneParser] for untrusted input or to expand $GENERATE directives.
 // All fields of the returned RR are set from the read data, except RR.Header().Rdlength which is set to 0.
 // Is you need a partial resource record with no rdata - for instance - for dynamic updates, see the [ANY]
 // documentation.
@@ -121,13 +122,15 @@ func NewRR(s string) (RR, error) {
 // ReadRR reads the RR contained in r.
 //
 // The string file is used in error reporting and to resolve relative
-// $INCLUDE directives.
+// $INCLUDE directives. $GENERATE is disabled.
 //
 // See NewRR for more documentation.
 func ReadRR(r io.Reader, file string) (RR, error) {
 	zp := NewZoneParser(r, ".", file)
 	zp.SetDefaultTTL(defaultTtl)
 	zp.SetIncludeAllowed(true)
+	zp.SetGenerateAllowed(false)
+	defer zp.closeIncludes()
 	rr, _ := zp.Next()
 	return rr, zp.Err()
 }
@@ -137,9 +140,9 @@ func ReadRR(r io.Reader, file string) (RR, error) {
 // Each parsed RR in the zone is returned sequentially from Next. An
 // optional comment can be retrieved with Comment.
 //
-// The directives $INCLUDE, $ORIGIN, $TTL and $GENERATE are all
-// supported. Although $INCLUDE is disabled by default.
-// Note that $GENERATE's range support up to a maximum of 65535 steps.
+// The directives $ORIGIN, $TTL and $GENERATE are enabled by default.
+// $GENERATE supports up to 65535 steps (65536 values) per directive.
+// $INCLUDE is disabled by default.
 //
 // Basic usage pattern when reading from a string (z) containing the
 // zone data:
@@ -180,14 +183,15 @@ type ZoneParser struct {
 	// sub is used to parse $INCLUDE files and $GENERATE directives.
 	// Next, by calling subNext, forwards the resulting RRs from this
 	// sub parser to the calling code.
-	sub  *ZoneParser
-	r    io.Reader
-	fsys fs.FS
+	sub     *ZoneParser
+	include fs.File // Only files opened by $INCLUDE are owned by the parser.
+	fsys    fs.FS
 
 	includeDepth uint8
 
-	includeAllowed     bool
-	generateDisallowed bool
+	includeAllowed  bool
+	generateAllowed bool
+	generated       bool
 }
 
 // NewZoneParser returns an RFC 1035 style zonefile parser that reads
@@ -210,8 +214,9 @@ func NewZoneParser(r io.Reader, origin, file string) *ZoneParser {
 
 		parseErr: pe,
 
-		origin: origin,
-		file:   file,
+		origin:          origin,
+		file:            file,
+		generateAllowed: true,
 	}
 }
 
@@ -231,6 +236,13 @@ func (zp *ZoneParser) SetDefaultTTL(ttl uint32) {
 //	/etc/shadow: dns: not a TTL: "root:$6$<redacted>::0:99999:7:::" at line: 1:125
 func (zp *ZoneParser) SetIncludeAllowed(v bool) {
 	zp.includeAllowed = v
+}
+
+// SetGenerateAllowed controls whether $GENERATE directives are expanded,
+// including in $INCLUDE files. The default is true. Set it to false before
+// calling Next to reject expansions in untrusted zone data.
+func (zp *ZoneParser) SetGenerateAllowed(v bool) {
+	zp.generateAllowed = v
 }
 
 // SetIncludeFS provides an [fs.FS] to use when looking for the target of
@@ -286,25 +298,16 @@ func (zp *ZoneParser) Comment() string {
 	return zp.c.Comment()
 }
 
-func (zp *ZoneParser) subNext() (RR, bool) {
-	if rr, ok := zp.sub.Next(); ok {
-		return rr, true
+// closeIncludes releases the active include chain even when ReadRR stops
+// after the first record. The original reader belongs to the caller.
+func (zp *ZoneParser) closeIncludes() {
+	if zp.sub != nil {
+		zp.sub.closeIncludes()
 	}
-
-	if zp.sub.r != nil {
-		if c, ok := zp.sub.r.(io.Closer); ok {
-			c.Close()
-		}
-		zp.sub.r = nil
+	if zp.include != nil {
+		_ = zp.include.Close()
+		zp.include = nil
 	}
-
-	if zp.sub.Err() != nil {
-		// We have errors to surface.
-		return nil, false
-	}
-
-	zp.sub = nil
-	return zp.Next()
 }
 
 // Next advances the parser to the next RR in the zonefile and
@@ -313,12 +316,27 @@ func (zp *ZoneParser) subNext() (RR, bool) {
 // error. After Next returns (nil, false), the Err method will return
 // any error that occurred during parsing.
 func (zp *ZoneParser) Next() (RR, bool) {
-	if zp.parseErr != nil {
-		return nil, false
+	for zp.parseErr == nil {
+		if zp.sub == nil {
+			if rr, ok := zp.next(); ok || zp.sub == nil {
+				return rr, ok
+			}
+		}
+		// A failed substitution can look like EOF in the middle of RDATA.
+		if rr, ok := zp.sub.Next(); ok && zp.sub.c.Err() == nil {
+			return rr, true
+		}
+		zp.sub.closeIncludes()
+		if zp.sub.Err() != nil {
+			// We have errors to surface.
+			return nil, false
+		}
+		zp.sub = nil
 	}
-	if zp.sub != nil {
-		return zp.subNext()
-	}
+	return nil, false
+}
+
+func (zp *ZoneParser) next() (RR, bool) {
 
 	// 6 possible beginnings of a line (_ is a space):
 	//
@@ -369,6 +387,9 @@ func (zp *ZoneParser) Next() (RR, bool) {
 			case zDirInclude:
 				st = zExpectDirIncludeBl
 			case zDirGenerate:
+				if !zp.generateAllowed {
+					return zp.setParseError("$GENERATE directive not allowed", l)
+				}
 				st = zExpectDirGenerateBl
 			case zRrtpe:
 				h.Rrtype = l.torc
@@ -435,7 +456,7 @@ func (zp *ZoneParser) Next() (RR, bool) {
 
 			// Start with the new file
 			includePath := l.token
-			var r1 io.Reader
+			var r1 fs.File
 			var e1 error
 			if zp.fsys != nil {
 				// fs.FS always uses / as separator, even on Windows, so use
@@ -470,10 +491,11 @@ func (zp *ZoneParser) Next() (RR, bool) {
 			}
 
 			zp.sub = NewZoneParser(r1, neworigin, includePath)
-			zp.sub.defttl, zp.sub.includeDepth, zp.sub.r = zp.defttl, zp.includeDepth+1, r1
+			zp.sub.defttl, zp.sub.includeDepth, zp.sub.include = zp.defttl, zp.includeDepth+1, r1
 			zp.sub.SetIncludeAllowed(true)
 			zp.sub.SetIncludeFS(zp.fsys)
-			return zp.subNext()
+			zp.sub.SetGenerateAllowed(zp.generateAllowed)
+			return nil, false
 		case zExpectDirTTLBl:
 			if l.value != zBlank {
 				return zp.setParseError("no blank after $TTL-directive", l)
@@ -527,7 +549,7 @@ func (zp *ZoneParser) Next() (RR, bool) {
 
 			st = zExpectDirGenerate
 		case zExpectDirGenerate:
-			if zp.generateDisallowed {
+			if zp.generated {
 				return zp.setParseError("nested $GENERATE directive not allowed", l)
 			}
 			if l.value != zString {
@@ -686,6 +708,11 @@ func (zp *ZoneParser) Next() (RR, bool) {
 				return zp.setParseError(err.err, err.lex)
 			}
 
+			// RDATA loops skip blanks, and a lexer error can arrive as one.
+			if zp.c.l.err {
+				return zp.setParseError(zp.c.l.token, zp.c.l)
+			}
+
 			if parseAsRFC3597 {
 				err := parseAsRR.(*RFC3597).fromRFC3597(rr)
 				if err != nil {
@@ -695,6 +722,10 @@ func (zp *ZoneParser) Next() (RR, bool) {
 
 			return rr, true
 		}
+	}
+
+	if st == zExpectDirGenerate && zp.c.Err() == nil {
+		return zp.setParseError("missing $GENERATE range", zp.c.l)
 	}
 
 	// If we get here, we and the h.Rrtype is still zero, we haven't parsed anything, this
@@ -710,7 +741,7 @@ type zlexer struct {
 	line   int
 	column int
 
-	comBuf  string
+	comBuf  []byte
 	comment string
 
 	l       lex
@@ -816,19 +847,14 @@ func (zl *zlexer) Next() (lex, bool) {
 	}
 
 	var (
-		str = make([]byte, maxTok) // Hold string text
-		com = make([]byte, maxTok) // Hold comment text
+		str = make([]byte, maxTok)       // Hold string text
+		com = zl.comBuf[:cap(zl.comBuf)] // Keep comments across continued lines
 
 		stri int // Offset in str (0 means empty)
-		comi int // Offset in com (0 means empty)
+		comi = len(zl.comBuf)
 
 		escape bool
 	)
-
-	if zl.comBuf != "" {
-		comi = copy(com[:], zl.comBuf)
-		zl.comBuf = ""
-	}
 
 	zl.comment = ""
 
@@ -839,9 +865,23 @@ func (zl *zlexer) Next() (lex, bool) {
 			// if buffer length is insufficient, increase it.
 			str = append(str[:], make([]byte, maxTok)...)
 		}
-		if comi >= len(com) {
+		if (zl.commt || x == ';') && comi >= len(com) {
 			// if buffer length is insufficient, increase it.
 			com = append(com[:], make([]byte, maxTok)...)
+		}
+
+		// RFC 1035 §5.1. A continued line separates items just like a
+		// space, including after a comment. Quoted newlines are literal.
+		if x == '\n' && zl.brace > 0 && !zl.quote {
+			if zl.commt {
+				zl.commt = false
+				zl.comBuf = com[:comi]
+			}
+			escape = false
+			if stri == 0 && zl.owner {
+				continue // The entry has not started yet.
+			}
+			x = ' '
 		}
 
 		switch x {
@@ -955,7 +995,7 @@ func (zl *zlexer) Next() (lex, bool) {
 			}
 
 			zl.commt = true
-			zl.comBuf = ""
+			zl.comBuf = nil
 
 			if comi > 1 {
 				// A newline was previously seen inside a comment that
@@ -963,9 +1003,7 @@ func (zl *zlexer) Next() (lex, bool) {
 				com[comi] = ' ' // convert newline to space
 				comi++
 				if comi >= len(com) {
-					l.token = "comment length insufficient for parsing"
-					l.err = true
-					return *l, true
+					com = append(com, make([]byte, maxTok)...)
 				}
 			}
 
@@ -973,7 +1011,7 @@ func (zl *zlexer) Next() (lex, bool) {
 			comi++
 
 			if stri > 0 {
-				zl.comBuf = string(com[:comi])
+				zl.comBuf = com[:comi]
 
 				l.value = zString
 				l.token = string(str[:stri])
@@ -991,67 +1029,47 @@ func (zl *zlexer) Next() (lex, bool) {
 		case '\n':
 			escape = false
 
-			// Escaped newline
 			if zl.quote {
 				str[stri] = x
 				stri++
 				break
 			}
 
-			if zl.commt {
-				// Reset a comment
-				zl.commt = false
-				zl.rrtype = false
+			zl.commt = false
 
-				// If not in a brace this ends the comment AND the RR
-				if zl.brace == 0 {
-					zl.owner = true
+			// If there is previous text, we should output it here
+			var retL lex
+			if stri != 0 {
+				l.value = zString
+				l.token = string(str[:stri])
 
-					l.value = zNewline
-					l.token = "\n"
-					zl.comment = string(com[:comi])
-					return *l, true
-				}
+				if !zl.rrtype {
+					tokenUpper := strings.ToUpper(l.token)
+					if t, ok := StringToType[tokenUpper]; ok {
+						zl.rrtype = true
 
-				zl.comBuf = string(com[:comi])
-				break
-			}
-
-			if zl.brace == 0 {
-				// If there is previous text, we should output it here
-				var retL lex
-				if stri != 0 {
-					l.value = zString
-					l.token = string(str[:stri])
-
-					if !zl.rrtype {
-						tokenUpper := strings.ToUpper(l.token)
-						if t, ok := StringToType[tokenUpper]; ok {
-							zl.rrtype = true
-
-							l.value = zRrtpe
-							l.torc = t
-						}
+						l.value = zRrtpe
+						l.torc = t
 					}
-
-					retL = *l
 				}
 
-				l.value = zNewline
-				l.token = "\n"
-
-				zl.comment = zl.comBuf
-				zl.comBuf = ""
-				zl.rrtype = false
-				zl.owner = true
-
-				if retL != (lex{}) {
-					zl.nextL = true
-					return retL, true
-				}
-
-				return *l, true
+				retL = *l
 			}
+
+			l.value = zNewline
+			l.token = "\n"
+
+			zl.comment = string(com[:comi])
+			zl.comBuf = nil
+			zl.rrtype = false
+			zl.owner = true
+
+			if retL != (lex{}) {
+				zl.nextL = true
+				return retL, true
+			}
+
+			return *l, true
 		case '\\':
 			// comments do not get escaped chars, everything is copied
 			if zl.commt {
@@ -1168,16 +1186,17 @@ func (zl *zlexer) Next() (lex, bool) {
 		l.token = string(str[:stri])
 		retL = *l
 
-		if comi <= 0 {
+		if comi <= 0 || zl.brace != 0 {
 			return retL, true
 		}
 	}
 
-	if comi > 0 {
+	if comi > 0 && zl.brace == 0 {
 		// Send remainder of com
 		l.value = zNewline
 		l.token = "\n"
 		zl.comment = string(com[:comi])
+		zl.comBuf = nil
 
 		if retL != (lex{}) {
 			zl.nextL = true
@@ -1230,37 +1249,47 @@ func typeToInt(token string) (uint16, bool) {
 	return uint16(typ), true
 }
 
-// stringToTTL parses things like 2w, 2m, etc, and returns the time in seconds.
+// stringToTTL limits zone text to the RFC 2181 §8 range. The wire field
+// remains unsigned (RFC 1035 §3.2.1, Erratum 2130, and RFC 8767 §4).
 func stringToTTL(token string) (uint32, bool) {
-	var s, i uint
-	for _, c := range token {
-		switch c {
-		case 's', 'S':
-			s += i
-			i = 0
-		case 'm', 'M':
-			s += i * 60
-			i = 0
-		case 'h', 'H':
-			s += i * 60 * 60
-			i = 0
-		case 'd', 'D':
-			s += i * 60 * 60 * 24
-			i = 0
-		case 'w', 'W':
-			s += i * 60 * 60 * 24 * 7
-			i = 0
-		case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-			i *= 10
-			i += uint(c) - '0'
-		default:
+	return stringToSeconds(token, math.MaxInt32)
+}
+
+// stringToSeconds parses things like 3600, 2w or 1h30m, up to limit seconds.
+func stringToSeconds(token string, limit uint64) (uint32, bool) {
+	var total, value uint64
+	var digits bool
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if c >= '0' && c <= '9' {
+			value = value*10 + uint64(c-'0')
+			digits = true
+		} else {
+			if !digits {
+				return 0, false
+			}
+			switch c {
+			case 's', 'S':
+				total += value
+			case 'm', 'M':
+				total += value * 60
+			case 'h', 'H':
+				total += value * 3600
+			case 'd', 'D':
+				total += value * 86400
+			case 'w', 'W':
+				total += value * 604800
+			default:
+				return 0, false
+			}
+			value, digits = 0, false
+		}
+		// This also bounds each operand before the next digit or unit.
+		if total+value > limit {
 			return 0, false
 		}
 	}
-	if s+i > math.MaxUint32 {
-		return 0, false
-	}
-	return uint32(s + i), true
+	return uint32(total + value), token != ""
 }
 
 // Parse LOC records' <digits>[.<digits>][mM] into a
