@@ -3,6 +3,7 @@ package dns
 import (
 	"bytes"
 	"net"
+	"strings"
 	"testing"
 )
 
@@ -141,6 +142,170 @@ func TestEDNS0_SUBNETUnpack(t *testing.T) {
 		if !ip.Equal(s2.Address) {
 			t.Errorf("address different after unpacking; expected %s, got %s", ip, s2.Address)
 		}
+	}
+}
+
+func TestEDNS0CookieValid(t *testing.T) {
+	for _, tc := range []struct {
+		n    int
+		want bool
+	}{
+		{0, false}, {1, false}, {7, false}, {8, true}, {9, false}, {15, false},
+		{16, true}, {17, true}, {24, true}, {40, true}, {41, false}, {200, false},
+	} {
+		wire := bytes.Repeat([]byte{0xab}, tc.n)
+		var e EDNS0_COOKIE
+		if err := e.unpack(wire); err != nil {
+			t.Fatalf("unpack %d-byte COOKIE: %v", tc.n, err)
+		}
+		if e.Valid() != tc.want {
+			t.Errorf("%d-byte COOKIE: want valid=%t", tc.n, tc.want)
+		}
+		if got, err := e.pack(); err != nil || !bytes.Equal(got, wire) {
+			t.Errorf("raw COOKIE changed for length %d: %x, err %v", tc.n, got, err)
+		}
+	}
+	for _, s := range []string{
+		"0123456789abcdeG", "0123456789abcdef0", strings.Repeat("a", 33), strings.Repeat("0", 79) + "z",
+	} {
+		if (&EDNS0_COOKIE{Cookie: s}).Valid() {
+			t.Errorf("accepted malformed hex %q", s)
+		}
+	}
+	if !(&EDNS0_COOKIE{Cookie: "0123456789ABCDEF"}).Valid() {
+		t.Error("rejected uppercase hex")
+	}
+}
+
+func TestEDNS0SubnetWire(t *testing.T) {
+	for _, wire := range [][]byte{
+		{0, 1, 0, 0},
+		{0, 2, 0, 0},
+		{0, 1, 24, 32, 192, 0, 2},
+		{0, 1, 25, 0, 192, 0, 2, 128},
+		{0, 2, 33, 128, 0x20, 1, 0xd, 0xb8, 128},
+	} {
+		var e EDNS0_SUBNET
+		if err := e.unpack(wire); err != nil {
+			t.Errorf("unpack %x: %v", wire, err)
+			continue
+		}
+		if got, err := e.pack(); err != nil || !bytes.Equal(got, wire) {
+			t.Errorf("repacked %x as %x, err %v", wire, got, err)
+		}
+	}
+	for _, wire := range [][]byte{
+		{0, 1, 0},
+		{0, 0, 0, 0},
+		{0, 3, 0, 0},
+		{0, 1, 0, 0, 0},
+		{0, 1, 25, 0, 192, 0, 2},
+		{0, 1, 24, 0, 192, 0, 2, 0},
+		{0, 1, 25, 0, 192, 0, 2, 129},
+		{0, 1, 33, 0, 192, 0, 2, 0, 0},
+		{0, 1, 0, 33},
+		{0, 2, 33, 0, 0x20, 1, 0xd, 0xb8},
+		{0, 2, 32, 0, 0x20, 1, 0xd, 0xb8, 0},
+		{0, 2, 33, 0, 0x20, 1, 0xd, 0xb8, 1},
+		{0, 2, 129, 0},
+		{0, 2, 0, 129},
+	} {
+		if err := new(EDNS0_SUBNET).unpack(wire); err == nil {
+			t.Errorf("accepted malformed subnet %x", wire)
+		}
+	}
+	for _, e := range []EDNS0_SUBNET{
+		{Family: 0},
+		{Family: 3},
+		{Family: 1, SourceNetmask: 33, Address: net.IPv4zero},
+		{Family: 1, SourceScope: 33, Address: net.IPv4zero},
+		{Family: 2, SourceNetmask: 129, Address: net.IPv6zero},
+		{Family: 2, SourceScope: 129, Address: net.IPv6zero},
+	} {
+		if _, err := e.pack(); err == nil {
+			t.Errorf("packed invalid subnet %+v", e)
+		}
+	}
+}
+
+func TestEDNS0SubnetMask(t *testing.T) {
+	for _, e := range []EDNS0_SUBNET{
+		{Family: 1, Address: net.IP{192, 0, 2, 255}},
+		{Family: 2, Address: net.ParseIP("2001:db8:fedc:ba98:7654:3210:ffff:ffff")},
+	} {
+		width := len(e.Address) * 8
+		for bits := 0; bits <= width; bits++ {
+			e.SourceNetmask = uint8(bits)
+			wire, err := e.pack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := e.Address.Mask(net.CIDRMask(bits, width))
+			if !bytes.Equal(wire[4:], want[:(bits+7)/8]) {
+				t.Errorf("packed %s as %x, want prefix of %s", &e, wire, want)
+			}
+		}
+	}
+}
+
+func TestEDNS0SubnetCopy(t *testing.T) {
+	e := &EDNS0_SUBNET{Family: 1, SourceNetmask: 24, Address: net.IP{192, 0, 2, 0}}
+	m := new(Msg).SetEdns0(1232, false)
+	m.IsEdns0().Option = []EDNS0{e}
+	c := m.Copy().IsEdns0().Option[0].(*EDNS0_SUBNET)
+	c.Address[0] = 10
+	if e.Address[0] != 192 {
+		t.Error("Msg.Copy shares the subnet address")
+	}
+}
+
+func TestEDNS0ExpireWire(t *testing.T) {
+	e := &EDNS0_EXPIRE{}
+	for _, n := range []int{4, 0, 1, 2, 3, 5, 8} {
+		wire := bytes.Repeat([]byte{1}, n)
+		err := e.unpack(wire)
+		if n != 0 && n != 4 {
+			if err == nil {
+				t.Errorf("accepted %d-byte EXPIRE", n)
+			}
+			continue
+		}
+		if err != nil || e.Empty != (n == 0) {
+			t.Errorf("unpack %x: got %+v, err %v", wire, *e, err)
+		}
+		if got, err := e.pack(); err != nil || !bytes.Equal(got, wire) {
+			t.Errorf("repacked %x as %x, err %v", wire, got, err)
+		}
+	}
+}
+
+func TestEDNS0KeepaliveWire(t *testing.T) {
+	e := &EDNS0_TCP_KEEPALIVE{}
+	for _, tc := range []struct {
+		wire []byte
+		want string
+	}{
+		{[]byte{0xff, 0xff}, "use tcp keep-alive, timeout 6553500ms"},
+		{nil, "use tcp keep-alive, timeout omitted"},
+		{[]byte{0, 0}, "use tcp keep-alive, timeout 0ms"},
+		{nil, "use tcp keep-alive, timeout omitted"},
+	} {
+		if err := e.unpack(tc.wire); err != nil {
+			t.Fatal(err)
+		}
+		if int(e.Length) != len(tc.wire) || e.String() != tc.want {
+			t.Errorf("unpack %x: length %d, text %q, want %q", tc.wire, e.Length, e, tc.want)
+		}
+		if got, err := e.copy().pack(); err != nil || !bytes.Equal(got, tc.wire) {
+			t.Errorf("repacked %x as %x, err %v", tc.wire, got, err)
+		}
+	}
+}
+
+func TestEDNS0EDEString(t *testing.T) {
+	e := &EDNS0_EDE{InfoCode: ExtendedErrorCodeOther, ExtraText: "café\r\nforged\t\x00\x1b\x7f\xff\u2028"}
+	if got, want := e.String(), "0 (Other): (café\\r\\nforged\\t\\x00\\x1b\\x7f\\xff\\u2028)"; got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 
@@ -284,6 +449,11 @@ func TestEDNS0_TCP_KEEPALIVE_pack(t *testing.T) {
 			expected: nil,
 		},
 		{
+			name:     "explicit zero",
+			edns:     &EDNS0_TCP_KEEPALIVE{Length: 2},
+			expected: []byte{0, 0},
+		},
+		{
 			name: "timeout 1",
 			edns: &EDNS0_TCP_KEEPALIVE{
 				Code:    EDNS0TCPKEEPALIVE,
@@ -310,4 +480,48 @@ func TestEDNS0_TCP_KEEPALIVE_pack(t *testing.T) {
 			}
 		})
 	}
+}
+
+func FuzzEDNS0Options(f *testing.F) {
+	for _, b := range [][]byte{
+		{}, {0}, {0, 0}, {0, 1}, {0, 1, 0, 0}, {0, 1, 25, 0, 192, 0, 2, 128},
+		{0, 2, 32, 0, 0x20, 1, 0xd, 0xb8}, {0, 0, '\n', 0xff}, make([]byte, 18),
+	} {
+		f.Add(b)
+	}
+	f.Fuzz(func(t *testing.T, b []byte) {
+		if len(b) > MaxMsgSize {
+			return
+		}
+		for _, code := range []uint16{
+			EDNS0LLQ, EDNS0UL, EDNS0NSID, EDNS0ESU, EDNS0DAU, EDNS0DHU, EDNS0N3U,
+			EDNS0SUBNET, EDNS0EXPIRE, EDNS0COOKIE, EDNS0TCPKEEPALIVE, EDNS0PADDING,
+			EDNS0EDE, EDNS0REPORTING, EDNS0ZONEVERSION, EDNS0LOCALSTART,
+		} {
+			e := makeDataOpt(code)
+			if err := e.unpack(b); err != nil {
+				continue
+			}
+			c := e.copy()
+			if c.Option() != code || c.String() != e.String() {
+				t.Fatalf("copy changed %T", e)
+			}
+			wire, err := e.pack()
+			if err != nil || len(wire) > MaxMsgSize {
+				t.Fatalf("pack %T: length %d, err %v", e, len(wire), err)
+			}
+			if got, err := c.pack(); err != nil || !bytes.Equal(got, wire) {
+				t.Fatalf("pack copied %T: wire mismatch, err %v", e, err)
+			}
+			if err := makeDataOpt(code).unpack(wire); err != nil {
+				t.Fatalf("unpack repacked %T: %v", e, err)
+			}
+			switch code {
+			case EDNS0SUBNET, EDNS0EXPIRE, EDNS0COOKIE, EDNS0TCPKEEPALIVE, EDNS0EDE:
+				if !bytes.Equal(wire, b) {
+					t.Fatalf("%T changed %x to %x", e, b, wire)
+				}
+			}
+		}
+	})
 }

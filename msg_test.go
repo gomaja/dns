@@ -28,6 +28,20 @@ var (
 	longestUnprintableDomain = maxUnprintableLabel[:61*4] + strings.Join([]string{".", ".", ".", "."}, maxUnprintableLabel)
 )
 
+func TestRcodeBadVersDisplay(t *testing.T) {
+	m := new(Msg).SetEdns0(1232, false)
+	m.Rcode = RcodeBadVers
+	if got := RcodeToString[m.Rcode]; got != "BADVERS" {
+		t.Errorf("message RCODE 16 = %q, want BADVERS", got)
+	}
+	if got := m.String(); !strings.Contains(got, "status: BADVERS,") {
+		t.Errorf("wrong status in %q", got)
+	}
+	if StringToRcode["BADSIG"] != RcodeBadSig || StringToRcode["BADVERS"] != RcodeBadVers {
+		t.Error("both TSIG BADSIG and EDNS BADVERS must resolve to 16")
+	}
+}
+
 func TestPackNoSideEffect(t *testing.T) {
 	m := new(Msg)
 	m.SetQuestion(Fqdn("example.com."), TypeNS)

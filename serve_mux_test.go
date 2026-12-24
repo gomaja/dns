@@ -2,6 +2,40 @@ package dns
 
 import "testing"
 
+func TestServeMuxDSRouting(t *testing.T) {
+	const child, parent = "sub.example.org.", "example.org."
+	for _, tc := range []struct {
+		name  string
+		zones []string
+		qname string
+		qtype uint16
+		want  string
+	}{
+		{"below zone", []string{parent, "."}, child, TypeDS, parent},
+		{"at cut", []string{child, parent, "."}, child, TypeDS, parent},
+		{"root parent", []string{parent, "."}, parent, TypeDS, "."},
+		{"root", []string{"."}, ".", TypeDS, "."},
+		{"closest ancestor", []string{parent, "org."}, child, TypeDS, parent},
+		{"missing parent", []string{child, "org.", "."}, child, TypeDS, "org."},
+		{"child only", []string{child}, child, TypeDS, child},
+		{"mixed case", []string{"SUB.example.org.", parent, "."}, "Sub.Example.ORG.", TypeDS, parent},
+		{"ordinary exact", []string{child, parent, "."}, child, TypeA, child},
+		{"ordinary below", []string{parent, "."}, child, TypeNS, parent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := NewServeMux()
+			var got string
+			for _, zone := range tc.zones {
+				mux.HandleFunc(zone, func(ResponseWriter, *Msg) { got = zone })
+			}
+			mux.ServeDNS(nil, new(Msg).SetQuestion(tc.qname, tc.qtype))
+			if got != tc.want {
+				t.Errorf("routed %s %s to %q, want %q", tc.qname, Type(tc.qtype), got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDotAsCatchAllWildcard(t *testing.T) {
 	mux := NewServeMux()
 	mux.Handle(".", HandlerFunc(HelloServer))

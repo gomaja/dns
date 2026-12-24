@@ -134,7 +134,9 @@ var OpcodeToString = map[int]string{
 	OpcodeUpdate: "UPDATE",
 }
 
-// RcodeToString maps Rcodes to strings.
+// RcodeToString maps DNS message response codes to strings.
+// Code 16 is BADVERS in an EDNS response (RFC 6891 §6.1.3).
+// BADSIG uses the same value in the TSIG Error field (RFC 8945 §5.2.2).
 var RcodeToString = map[int]string{
 	RcodeSuccess:                    "NOERROR",
 	RcodeFormatError:                "FORMERR",
@@ -148,15 +150,14 @@ var RcodeToString = map[int]string{
 	RcodeNotAuth:                    "NOTAUTH",
 	RcodeNotZone:                    "NOTZONE",
 	RcodeStatefulTypeNotImplemented: "DSOTYPENI",
-	RcodeBadSig:                     "BADSIG", // Also known as RcodeBadVers, see RFC 6891
-	//	RcodeBadVers:        "BADVERS",
-	RcodeBadKey:    "BADKEY",
-	RcodeBadTime:   "BADTIME",
-	RcodeBadMode:   "BADMODE",
-	RcodeBadName:   "BADNAME",
-	RcodeBadAlg:    "BADALG",
-	RcodeBadTrunc:  "BADTRUNC",
-	RcodeBadCookie: "BADCOOKIE",
+	RcodeBadVers:                    "BADVERS",
+	RcodeBadKey:                     "BADKEY",
+	RcodeBadTime:                    "BADTIME",
+	RcodeBadMode:                    "BADMODE",
+	RcodeBadName:                    "BADNAME",
+	RcodeBadAlg:                     "BADALG",
+	RcodeBadTrunc:                   "BADTRUNC",
+	RcodeBadCookie:                  "BADCOOKIE",
 }
 
 // compressionMap is used to allow a more efficient compression map

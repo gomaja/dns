@@ -75,8 +75,13 @@ type RR_Header struct {
 // Header returns itself. This is here to make RR_Header implements the RR interface.
 func (h *RR_Header) Header() *RR_Header { return h }
 
-// Just to implement the RR interface.
-func (h *RR_Header) copy() RR { return nil }
+func (h *RR_Header) copy() RR {
+	if h == nil {
+		return nil
+	}
+	c := *h
+	return &c
+}
 
 func (h *RR_Header) String() string {
 	var s string
