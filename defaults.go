@@ -325,24 +325,16 @@ func IsMsg(buf []byte) error {
 
 // IsFqdn checks if a domain name is fully qualified.
 func IsFqdn(s string) bool {
-	// Check for (and remove) a trailing dot, returning if there isn't one.
 	if s == "" || s[len(s)-1] != '.' {
 		return false
 	}
-	s = s[:len(s)-1]
 
-	// If we don't have an escape sequence before the final dot, we know it's
-	// fully qualified and can return here.
-	if s == "" || s[len(s)-1] != '\\' {
-		return true
+	// RFC 1035 §5.1. Only an unescaped final dot ends an absolute name.
+	backslashes := 0
+	for i := len(s) - 2; i >= 0 && s[i] == '\\'; i-- {
+		backslashes++
 	}
-
-	// Otherwise we have to check if the dot is escaped or not by checking if
-	// there are an odd or even number of escape sequences before the dot.
-	i := strings.LastIndexFunc(s, func(r rune) bool {
-		return r != '\\'
-	})
-	return (len(s)-i)%2 != 0
+	return backslashes%2 == 0
 }
 
 // IsRRset reports whether a set of RRs is a valid RRset as defined by RFC 2181 §5.
@@ -394,12 +386,23 @@ func Fqdn(s string) string {
 // form is lowercase and fully qualified. Only US-ASCII letters are affected. See
 // Section 6.2 in RFC 4034.
 func CanonicalName(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r >= 'A' && r <= 'Z' {
-			r += 'a' - 'A'
+	s = Fqdn(s)
+	// Work on octets: strings.Map replaces those that are not valid UTF-8.
+	i := strings.IndexAny(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	if i < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	b.WriteString(s[:i])
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
 		}
-		return r
-	}, Fqdn(s))
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 // Copied from the official Go code.

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -433,10 +434,9 @@ func (rr *SOA) parse(c *zlexer, o string) *ParseError {
 				// Serial must be a number
 				return &ParseError{err: "bad SOA zone parameter", lex: l}
 			}
-			// We allow other fields to be unitful duration strings
-			if v, ok = stringToTTL(l.token); !ok {
+			// RFC 1035 §3.3.13: these are 32 bit values, not TTLs.
+			if v, ok = stringToSeconds(l.token, math.MaxUint32); !ok {
 				return &ParseError{err: "bad SOA zone parameter", lex: l}
-
 			}
 		} else {
 			v = uint32(j)

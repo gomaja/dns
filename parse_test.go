@@ -616,10 +616,11 @@ func TestRelativeNameErrors(t *testing.T) {
 }
 
 func TestHIP(t *testing.T) {
+	// RFC 8005 §§6–7. The example wraps the key only for publication.
 	h := `www.example.com.      IN  HIP ( 2 200100107B1A74DF365639CC39F1D578
-                                AwEAAbdxyhNuSutc5EMzxTs9LBPCIkOFH8cIvM4p
-9+LrV4e19WzK00+CI6zBCQTdtWsuxKbWIy87UOoJTwkUs7lBu+Upr1gsNrut79ryra+bSRGQ
-b1slImA8YVJyuIDsj7kwzG7jnERNqnWxZ48AWkskmdHaVDP4BcelrTI3rMXdXF5D
+                                AwEAAbdxyhNuSutc5EMzxTs9LBPCIkOFH8cIvM4p` +
+		`9+LrV4e19WzK00+CI6zBCQTdtWsuxKbWIy87UOoJTwkUs7lBu+Upr1gsNrut79ryra+bSRGQ` +
+		`b1slImA8YVJyuIDsj7kwzG7jnERNqnWxZ48AWkskmdHaVDP4BcelrTI3rMXdXF5D
                                 rvs1.example.com.
                                 rvs2.example.com. )`
 	rr, err := NewRR(h)
@@ -659,9 +660,8 @@ func TestLineNumberError2(t *testing.T) {
 		"example.com 1000 IN TALINK ( a.example.com. b..example.com. )":                                      "dns: bad TALINK NextName: \"b..example.com.\" at line: 1:60",
 		`example.com 1000 IN TALINK ( a.example.com.
 	bb..example.com. )`: "dns: bad TALINK NextName: \"bb..example.com.\" at line: 2:18",
-		// This is a bug, it should report an error on line 1, but the new is already processed.
 		`example.com 1000 IN TALINK ( a.example.com.  b...example.com.
-	)`: "dns: bad TALINK NextName: \"b...example.com.\" at line: 2:1"}
+	)`: "dns: bad TALINK NextName: \"b...example.com.\" at line: 1:61"}
 
 	for in, errStr := range tests {
 		_, err := NewRR(in)
