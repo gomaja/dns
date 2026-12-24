@@ -651,7 +651,8 @@ func unpackDataDomainNames(msg []byte, off, end int) ([]string, int, error) {
 		return nil, len(msg), &Error{err: "overflow unpacking domain names"}
 	}
 	for off < end {
-		s, off, err = UnpackDomainName(msg, off)
+		// RFC 8005 §5.6 forbids compression in HIP rendezvous server names.
+		s, off, err = unpackDomainName(msg[:end], off, false)
 		if err != nil {
 			return servers, len(msg), err
 		}
